@@ -1,6 +1,42 @@
 import { ChatMessage } from '../types';
-import { storage } from './storage';
-import { CURATED_RECIPES, getAvailableGeminiModel, cachedWorkingVersion } from './gemini';
+import { getAuthToken } from './apiClient';
+import {
+  getGeminiApiKey,
+  isGeminiLocalMode,
+  isServerGeminiConfigured
+} from './aiPreferences';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+import {
+  CURATED_RECIPES,
+  getAvailableGeminiModel,
+  cachedWorkingVersion,
+  PREFERRED_GEMINI_MODELS,
+  isNonEdibleItem,
+  fetchWithTimeout,
+  extractGeminiResponseText,
+  setCachedWorkingModel,
+  generateDynamicRecipes,
+  isValidIngredient
+} from './gemini';
+
+export function isNonEdibleChatPrompt(prompt: string): boolean {
+  if (typeof prompt !== 'string') return false;
+  const sanitized = prompt
+    .replace(
+      /(?:di|dalam|isi|dari|ke|masuk|tanpa|simpan\s+di|suhu|laci)\s+(?:kulkas|lemari\s+(?:es|pendingin)|rumah|meja(?:\s+makan|\s+dapur)?|kantor)/gi,
+      ' '
+    )
+    .replace(/\b(?:kulkas\s+saya|kulkas\s+rumah|lemari\s+pendingin|lemari\s+es)\b/gi, ' ')
+    .replace(/(?:masak|makan|bahan|ada)\s+di\s+(?:rumah|kulkas|kantor)/gi, ' ')
+    .replace(
+      /(?:wadah|kantong|bungkus|botol|kotak\s+makan|pakai|dengan|menggunakan)\s+(?:plastik|kertas(?:\s+tisu|\s+roti|\s+nasi)?|kaca|keramik)/gi,
+      ' '
+    )
+    .replace(/(?:kertas\s+tisu|tisu\s+dapur|(?:zat|sumber|kaya|tinggi)\s+besi)/gi, ' ')
+    .replace(/(?:cuci\s+tangan|hilangkan\s+bau(?:\s+amis)?(?:\s+di\s+tangan)?)\s+(?:pakai|dengan)\s+sabun/gi, ' ');
+  return isNonEdibleItem(sanitized);
+}
 
 /**
  * Pertanyaan saran awal untuk mempermudah pengguna berinteraksi dengan agen
@@ -24,6 +60,57 @@ export function formatChatTime(date: Date = new Date()): string {
   });
 }
 
+const RECIPE_QUERY_STOPWORDS = new Set([
+  'apa',
+  'dan',
+  'mau',
+  'ini',
+  'itu',
+  'yang',
+  'ada',
+  'bisa',
+  'buat',
+  'untuk',
+  'dari',
+  'dengan',
+  'atau',
+  'cara',
+  'resep',
+  'masak',
+  'masakan',
+  'makan',
+  'makanan',
+  'menu',
+  'bahan',
+  'ide',
+  'saya',
+  'aku',
+  'kamu',
+  'tolong',
+  'dong',
+  'bikin',
+  'kasih',
+  'pagi',
+  'siang',
+  'sore',
+  'malam',
+  'sarapan'
+]);
+
+function extractRecipeQueryWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/gi, ' ')
+    .split(/\s+/)
+    .map(w => w.trim())
+    .filter(w => w.length > 2 && !RECIPE_QUERY_STOPWORDS.has(w));
+}
+
+function parsePrepTimeMinutes(prepTime: string): number {
+  const match = prepTime.match(/\d+/);
+  return match ? parseInt(match[0], 10) : Number.POSITIVE_INFINITY;
+}
+
 /**
  * Mesin lokal cerdas (Smart Fallback Knowledge Engine)
  * Memastikan agen selalu dapat menjawab pertanyaan kuliner pengguna dengan cepat dan akurat
@@ -32,17 +119,26 @@ export function formatChatTime(date: Date = new Date()): string {
 export function getLocalAgentResponse(prompt: string): string {
   const cleanPrompt = prompt.toLowerCase().trim();
 
-  // 1. Sapaan & Identitas
-  if (
-    cleanPrompt.includes('halo') ||
-    cleanPrompt.includes('hai') ||
-    cleanPrompt.includes('hei') ||
-    cleanPrompt.includes('pagi') ||
-    cleanPrompt.includes('siang') ||
-    cleanPrompt.includes('malam') ||
-    cleanPrompt.includes('siapa kamu') ||
-    cleanPrompt.includes('bantuan')
-  ) {
+  // 0. Culinary Guardrail untuk benda non-pangan pada mode offline/fallback
+  if (isNonEdibleChatPrompt(cleanPrompt)) {
+    return (
+      '🛡️ **Mohon maaf, benda tersebut bukan merupakan bahan makanan!**\n\n' +
+      'Sebagai **Chef AI BEMAS**, saya hanya dapat meracik resep masakan dari bahan pangan yang aman dan layak dikonsumsi manusia. ' +
+      'Coba sebutkan bahan dapur asli seperti *telur, tahu, tempe, ayam, atau sayuran*, ya!'
+    );
+  }
+
+  // 1. Sapaan & Identitas (tanpa membajak query berniat kuliner)
+  const hasCulinaryIntent =
+    /\b(resep|masak|masakan|kalori|gizi|nutrisi|makan|sarapan|makanan|bahan|tips|simpan|awet|hemat|beli|kuliner|goreng|tumis|sup|thailand|telur|tahu|tempe|ayam|ikan|sayur|diet|protein|sehat|cepat|praktis|15\s*menit|menu|sambal|nasi|mie)\b/i.test(
+      cleanPrompt
+    );
+  const isGreetingOrIdentity =
+    /^(halo|hai|hei|hi|hello|selamat\s+(pagi|siang|sore|malam)|pagi|siang|malam)\b|siapa kamu|\bbantuan\b/i.test(
+      cleanPrompt
+    );
+
+  if (isGreetingOrIdentity && !hasCulinaryIntent) {
     return (
       'Halo! Saya **Chef AI BEMAS** 🍳, asisten kuliner pribadi Anda di aplikasi BEMAS (Beli atau Masak).\n\n' +
       'Saya siap membantu Anda dengan:\n' +
@@ -54,15 +150,22 @@ export function getLocalAgentResponse(prompt: string): string {
     );
   }
 
+  const hasExplicitRecipeRequest = /\b(resep|bikin|olah|masak\s+apa|ide\s+masak)\b/i.test(cleanPrompt);
+  const detectedFoodWords = extractRecipeQueryWords(cleanPrompt).filter(
+    w => !['sehat', 'diet', 'budget', 'hemat', 'tips', 'trik', 'crispy', 'enak', 'praktis', 'cepat'].includes(w)
+  );
+  const shouldPrioritizeRecipe = hasExplicitRecipeRequest && detectedFoodWords.length > 0;
+
   // 2. Dilema Masak vs Beli (BEMAS Core Concept)
   if (
-    cleanPrompt.includes('beli atau masak') ||
-    cleanPrompt.includes('masak atau beli') ||
-    cleanPrompt.includes('lebih hemat') ||
-    cleanPrompt.includes('hemat mana') ||
-    cleanPrompt.includes('dilema') ||
-    cleanPrompt.includes('murah mana') ||
-    cleanPrompt.includes('budget')
+    !shouldPrioritizeRecipe &&
+    (cleanPrompt.includes('beli atau masak') ||
+      cleanPrompt.includes('masak atau beli') ||
+      cleanPrompt.includes('lebih hemat') ||
+      cleanPrompt.includes('hemat mana') ||
+      cleanPrompt.includes('dilema') ||
+      cleanPrompt.includes('murah mana') ||
+      /\bbudget\b/i.test(cleanPrompt))
   ) {
     return (
       '⚖️ **Analisis Dilema BEMAS: Masak Sendiri vs Beli Jadi**\n\n' +
@@ -80,12 +183,8 @@ export function getLocalAgentResponse(prompt: string): string {
 
   // 3. Kalori & Nutrisi
   if (
-    cleanPrompt.includes('kalori') ||
-    cleanPrompt.includes('gizi') ||
-    cleanPrompt.includes('nutrisi') ||
-    cleanPrompt.includes('diet') ||
-    cleanPrompt.includes('protein') ||
-    cleanPrompt.includes('sehat')
+    !shouldPrioritizeRecipe &&
+    (/\b(kalori|gizi|nutrisi|diet|protein|sehat)\b/i.test(cleanPrompt))
   ) {
     if (cleanPrompt.includes('nasi goreng')) {
       return (
@@ -108,14 +207,10 @@ export function getLocalAgentResponse(prompt: string): string {
     );
   }
 
-  // 4. Tips Dapur & Penyimpanan
+  // 4. Tips Dapur & Penyimpanan (gunakan word boundary untuk 'trik' agar 'kompor listrik' tidak terbajak)
   if (
-    cleanPrompt.includes('simpan') ||
-    cleanPrompt.includes('awet') ||
-    cleanPrompt.includes('tahan lama') ||
-    cleanPrompt.includes('meletup') ||
-    cleanPrompt.includes('tips') ||
-    cleanPrompt.includes('trik')
+    !shouldPrioritizeRecipe &&
+    /\b(simpan|awet|tahan\s+lama|meletup|tips|trik)\b/i.test(cleanPrompt)
   ) {
     return (
       '💡 **Tips Dapur Praktis dari Chef AI:**\n\n' +
@@ -126,12 +221,74 @@ export function getLocalAgentResponse(prompt: string): string {
     );
   }
 
-  // 5. Pencocokan Resep berdasarkan kata kunci bahan
-  const matchedRecipes = CURATED_RECIPES.filter(recipe => {
-    const combined = `${recipe.title} ${recipe.matchedIngredients.join(' ')} ${recipe.description}`.toLowerCase();
-    const words = cleanPrompt.split(/\s+/);
-    return words.some(w => w.length > 2 && combined.includes(w));
-  });
+  // 5. Rekomendasi Resep Cepat (< 15 Menit)
+  const isFastRecipeQuery =
+    /\b(15\s*menit|cepat|kilat|praktis|singkat)\b/i.test(cleanPrompt);
+
+  if (isFastRecipeQuery) {
+    const queryWords = extractRecipeQueryWords(cleanPrompt).filter(
+      w => !['cepat', 'kilat', 'praktis', 'singkat', 'menit', 'bawah'].includes(w)
+    );
+    const fastRecipes = CURATED_RECIPES.filter(r => parsePrepTimeMinutes(r.prepTime) <= 15);
+
+    if (fastRecipes.length > 0) {
+      const rankedFastRecipes = [...fastRecipes].sort((a, b) => {
+        if (queryWords.length === 0) return 0;
+        const wordsA = new Set(
+          `${a.title} ${a.matchedIngredients.join(' ')} ${a.description}`
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]+/gi, ' ')
+            .split(/\s+/)
+        );
+        const wordsB = new Set(
+          `${b.title} ${b.matchedIngredients.join(' ')} ${b.description}`
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]+/gi, ' ')
+            .split(/\s+/)
+        );
+        const scoreA = queryWords.filter(w => wordsA.has(w)).length;
+        const scoreB = queryWords.filter(w => wordsB.has(w)).length;
+        return scoreB - scoreA;
+      });
+
+      const listText = rankedFastRecipes
+        .map(
+          (recipe, idx) =>
+            `${idx + 1}. **${recipe.title}** (${recipe.prepTime} • ${recipe.difficulty})\n` +
+            `   • Bahan utama: ${recipe.matchedIngredients.join(', ')}\n` +
+            `   • ${recipe.description}`
+        )
+        .join('\n\n');
+
+      const topFast = rankedFastRecipes[0];
+      return (
+        `⏱️ **Rekomendasi Resep Praktis (≤ 15 Menit)**\n\n` +
+        `Berikut pilihan menu cepat dan lezat yang siap dalam 15 menit:\n\n` +
+        `${listText}\n\n` +
+        `💡 *Tips Koki (${topFast.title}):* ${topFast.tips || 'Siapkan semua bahan dan bumbu sebelum memanaskan wajan agar memasak lebih cepat.'}`
+      );
+    }
+  }
+
+  // 6. Pencocokan Resep berdasarkan kata kunci bahan (word-aware, bebas tanda baca & stopwords)
+  const queryWords = extractRecipeQueryWords(cleanPrompt);
+  const matchedRecipes =
+    queryWords.length === 0
+      ? []
+      : CURATED_RECIPES.map(recipe => {
+          const recipeWords = new Set(
+            `${recipe.title} ${recipe.matchedIngredients.join(' ')} ${recipe.description}`
+              .toLowerCase()
+              .replace(/[^a-z0-9\s]+/gi, ' ')
+              .split(/\s+/)
+              .filter(Boolean)
+          );
+          const matchCount = queryWords.filter(w => recipeWords.has(w)).length;
+          return { recipe, matchCount };
+        })
+          .filter(item => item.matchCount > 0)
+          .sort((a, b) => b.matchCount - a.matchCount)
+          .map(item => item.recipe);
 
   if (matchedRecipes.length > 0) {
     const topRecipe = matchedRecipes[0];
@@ -144,8 +301,8 @@ export function getLocalAgentResponse(prompt: string): string {
       `${topRecipe.description}\n\n` +
       `⏱️ **Waktu Persiapan:** ${topRecipe.prepTime} | 📊 **Kesulitan:** ${topRecipe.difficulty}\n\n` +
       `📋 **Bahan Utama & Takaran:**\n${ingrList}\n\n` +
-      `🔥 **Langkah Singkat:**\n` +
-      topRecipe.steps.slice(0, 3).map((s, idx) => `  ${idx + 1}. ${s}`).join('\n') +
+      `🔥 **Langkah Memasak:**\n` +
+      topRecipe.steps.map((s, idx) => `  ${idx + 1}. ${s}`).join('\n') +
       `\n\n💡 *Tips Koki:* ${topRecipe.tips || 'Masak dengan api sedang agar matang merata.'}\n\n` +
       (topRecipe.nutritionFacts
         ? `🥗 *Nilai Gizi:* ${topRecipe.nutritionFacts.calories} kkal | Protein ${topRecipe.nutritionFacts.protein} | Karbohidrat ${topRecipe.nutritionFacts.carbs}`
@@ -153,10 +310,28 @@ export function getLocalAgentResponse(prompt: string): string {
     );
   }
 
-  // 6. Tanggapan Umum Relevan
+  // 6b. Synthesizer dinamis bila pengguna menyebut bahan dapur di luar 3 resep kurasi (misal: ayam, tempe, kangkung, ikan, mie)
+  const candidateIngredients = queryWords.filter(w => isValidIngredient(w));
+  if (candidateIngredients.length > 0 && hasCulinaryIntent) {
+    const dynamicList = generateDynamicRecipes(candidateIngredients);
+    if (dynamicList.length > 0) {
+      const topDynamic = dynamicList[0];
+      return (
+        `🍳 **Rekomendasi Resep Spesial: ${topDynamic.title}**\n\n` +
+        `${topDynamic.description}\n\n` +
+        `⏱️ **Waktu Persiapan:** ${topDynamic.prepTime} | 📊 **Kesulitan:** ${topDynamic.difficulty}\n\n` +
+        `🔥 **Langkah Memasak:**\n` +
+        topDynamic.steps.map((s, idx) => `  ${idx + 1}. ${s}`).join('\n') +
+        `\n\n💡 *Tips Koki:* ${topDynamic.tips || 'Masak dengan api sedang agar bumbu meresap sempurna.'}`
+      );
+    }
+  }
+
+  // 7. Tanggapan Umum Relevan
+  const safeDisplayPrompt = prompt.replace(/[*_\r\n]+/g, ' ').trim();
   return (
     `Terima kasih atas pertanyaannya! 👩‍🍳\n\n` +
-    `Untuk pertanyaan mengenai: *"${prompt}"*,\n` +
+    `Untuk pertanyaan mengenai: *"${safeDisplayPrompt}"*,\n` +
     `Saya dapat membantu merekomendasikan variasi menu, langkah memasak, atau perbandingan budget belanja bahan vs membeli di warung/restoran.\n\n` +
     `Coba sebutkan bahan masakan yang sedang Anda miliki di rumah (misal: *telur, bawang putih, kecap, cabai*), dan saya akan siapkan resep terbaik untuk Anda!`
   );
@@ -168,59 +343,137 @@ export function getLocalAgentResponse(prompt: string): string {
  */
 export async function sendAgentMessage(
   userPrompt: string,
-  _history: ChatMessage[] = []
+  history: ChatMessage[] = []
 ): Promise<string> {
-  const trimmed = userPrompt.trim();
+  if (typeof userPrompt !== 'string') {
+    return 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.';
+  }
+  const trimmed = userPrompt.trim().slice(0, 2000);
   if (!trimmed) {
     return 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.';
   }
 
-  const apiKey = storage.getGeminiApiKey();
+  if (isNonEdibleChatPrompt(trimmed)) {
+    return getLocalAgentResponse(trimmed);
+  }
 
-  // Jika ada Gemini API Key, gunakan model Gemini Flash untuk respon interaktif dinamis
-  if (apiKey) {
-    try {
-      const activeModel = await getAvailableGeminiModel(apiKey);
-      const url = `https://generativelanguage.googleapis.com/${cachedWorkingVersion || 'v1beta'}/models/${activeModel}:generateContent?key=${apiKey}`;
-      const payload = {
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text:
-                  `Anda adalah "Chef AI BEMAS", asisten kuliner pribadi cerdas dan ramah dalam aplikasi BEMAS (Beli atau Masak).\n` +
-                  `Jawablah dengan gaya bahasa Indonesia yang ramah, santun, jelas, dan berorientasi pada kemudahan memasak di rumah, pemilihan kuliner lokal, perbandingan belanja vs masak (dilema BEMAS), serta kesehatan/nilai gizi.\n\n` +
-                  `Pertanyaan Pengguna: "${trimmed}"`
-              }
-            ]
-          }
-        ],
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 600
-        }
-      };
+  const apiKey = getGeminiApiKey();
+  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
 
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify(payload)
+  // Jika ada Gemini API Key atau kunci server aktif, gunakan model Gemini Flash untuk respon interaktif dinamis
+  if (canCallRemoteAi) {
+    const preferredModel = await getAvailableGeminiModel(apiKey);
+    const candidateModels = [
+      preferredModel,
+      ...PREFERRED_GEMINI_MODELS.filter(m => m !== preferredModel)
+    ];
+
+    const systemInstructionText =
+      `Anda adalah "Chef AI BEMAS", asisten kuliner pribadi cerdas dan ramah dalam aplikasi BEMAS (Beli atau Masak).\n` +
+      `Jawablah dengan gaya bahasa Indonesia yang ramah, santun, jelas, dan berorientasi pada kemudahan memasak di rumah, pemilihan kuliner lokal, perbandingan belanja vs masak (dilema BEMAS), serta kesehatan/nilai gizi.\n\n` +
+      `PENTING (CULINARY GUARDRAIL): Jika pengguna bertanya resep atau cara memasak dari barang yang jelas BUKAN bahan makanan (seperti kendaraan, tipe motor/mobil, suku cadang, barang elektronik, bahan kimia/berbahaya, atau benda mati), tolaklah dengan sopan dan ramah (bisa dengan sedikit sentuhan humor koki) bahwa benda tersebut tidak dapat dimasak atau dimakan.`;
+
+    const recentTurns = (Array.isArray(history) ? history : [])
+      .filter(
+        msg =>
+          msg &&
+          msg.id !== 'msg-welcome-0' &&
+          typeof msg.text === 'string' &&
+          msg.text.trim().length > 0 &&
+          !msg.text.startsWith('Maaf, terjadi kendala')
+      )
+      .slice(-6)
+      .map(msg => ({
+        role: msg.sender === 'user' ? ('user' as const) : ('model' as const),
+        parts: [{ text: msg.text.trim().slice(0, 2000) }]
+      }));
+
+    // Pastikan giliran percakapan bergantian rapi & diawali oleh 'user'
+    const contents: { role: 'user' | 'model'; parts: { text: string }[] }[] = [];
+    for (const turn of recentTurns) {
+      if (contents.length === 0 && turn.role === 'model') {
+        continue;
+      }
+      const last = contents[contents.length - 1];
+      if (last && last.role === turn.role) {
+        last.parts[0].text = `${last.parts[0].text}\n${turn.parts[0].text}`;
+      } else {
+        contents.push({ role: turn.role, parts: [{ text: turn.parts[0].text }] });
+      }
+    }
+
+    const lastContent = contents[contents.length - 1];
+    if (lastContent && lastContent.role === 'user') {
+      if (lastContent.parts[0].text !== trimmed) {
+        lastContent.parts[0].text = `${lastContent.parts[0].text}\n${trimmed}`;
+      }
+    } else {
+      contents.push({
+        role: 'user',
+        parts: [{ text: trimmed }]
       });
+    }
 
-      if (response.ok) {
-        const data = await response.json();
-        const candidateText =
-          data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (candidateText && typeof candidateText === 'string') {
-          return candidateText.trim();
+    const payload = {
+      systemInstruction: {
+        parts: [{ text: systemInstructionText }]
+      },
+      contents,
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 1024
+      }
+    };
+
+    for (const targetModel of candidateModels) {
+      try {
+        const authToken = getAuthToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json'
+        };
+        if (apiKey) {
+          headers['x-goog-api-key'] = apiKey;
+        }
+        if (authToken) {
+          headers['Authorization'] = `Bearer ${authToken}`;
+        }
+        const response = await fetchWithTimeout(
+          `${API_BASE}/api/v1/ai/generate`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: targetModel,
+              version: cachedWorkingVersion || 'v1beta',
+              systemInstruction: payload.systemInstruction,
+              contents: payload.contents,
+              generationConfig: payload.generationConfig
+            })
+          },
+          15000
+        );
+
+        if (response.ok) {
+          const data = await response.json();
+          const candidateText = extractGeminiResponseText(data);
+          if (candidateText) {
+            setCachedWorkingModel(targetModel);
+            return candidateText;
+          }
+        }
+
+        if (response.status === 503 || response.status === 404 || response.status === 429) {
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (
+          err instanceof TypeError ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          break;
         }
       }
-    } catch {
-      // Jika terjadi error jaringan / API rate limit, alihkan mulus ke local knowledge engine
     }
   }
 

@@ -1,11 +1,22 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   addIngredientsToList,
+  analyzeIngredientsFreshnessAndShelfLife,
   filterRecipesByCategory,
   generateRecipesWithAI,
   getRecipeCacheKey,
   isValidIngredient,
   sanitizeIngredient,
+  isNonEdibleItem,
+  CulinaryGuardrailError,
+  extractIngredientsFromPrompt,
+  generateIngredientImageWithAI,
+  detectIngredientsFromImage,
+  detectAndGenerateRecipesFromImage,
+  buildIngredientSceneSvgDataUrl,
+  ensureRecipeDetails,
+  isGenericCameraFileName,
+  fetchWithTimeout,
   CURATED_RECIPES
 } from '../services/gemini';
 import { storage } from '../services/storage';
@@ -54,6 +65,25 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       const invalidRes = addIngredientsToList(['Telur'], '99999');
       expect(invalidRes.error).toBe('Nama bahan makanan tidak valid (minimal 2 huruf)');
     });
+
+    it('Culinary Guardrail: harus mendeteksi dan menolak barang non-pangan (kendaraan, suku cadang, elektronik, material)', () => {
+      expect(isNonEdibleItem('mio karbu')).toBe(true);
+      expect(isNonEdibleItem('beat')).toBe(true);
+      expect(isNonEdibleItem('vario')).toBe(true);
+      expect(isNonEdibleItem('gerinda')).toBe(true);
+      expect(isNonEdibleItem('semen')).toBe(true);
+      expect(isNonEdibleItem('laptop')).toBe(true);
+
+      // Bahan makanan asli tidak boleh tertolak
+      expect(isNonEdibleItem('telur')).toBe(false);
+      expect(isNonEdibleItem('tahu sutra')).toBe(false);
+      expect(isNonEdibleItem('ikan bandeng')).toBe(false);
+      expect(isNonEdibleItem('lemon tea')).toBe(false);
+
+      const rejectRes = addIngredientsToList(['Telur'], 'mio karbu');
+      expect(rejectRes.error).toContain("bukan merupakan bahan makanan");
+      expect(rejectRes.added).toHaveLength(0);
+    });
   });
 
   describe('UC-03 Normal Flow, Exceptional Flows, & Prompt Caching (SDD 3.3.1)', () => {
@@ -65,6 +95,43 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       await expect(generateRecipesWithAI(['   ', '123'])).rejects.toThrow(
         'Silakan masukkan minimal satu bahan makanan'
       );
+    });
+
+    it('Culinary Guardrail: harus menolak generateRecipesWithAI jika diinput bahan non-makanan', async () => {
+      await expect(
+        generateRecipesWithAI(['mio karbu', 'beat'])
+      ).rejects.toThrow(CulinaryGuardrailError);
+
+      await expect(
+        generateRecipesWithAI(['telur', 'gerinda'])
+      ).rejects.toThrow(/bukan merupakan bahan makanan/i);
+    });
+
+    it('Culinary Guardrail: harus menangani penolakan AI Gemini saat input lolos filter awal tetapi ditolak AI', async () => {
+      storage.setGeminiApiKey('AIzaSyDummyKeyForTest');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      rejected: true,
+                      reason: 'Mohon maaf, larper bukan merupakan bahan makanan yang dapat diolah.'
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      await expect(
+        generateRecipesWithAI(['larper'])
+      ).rejects.toThrow('Mohon maaf, larper bukan merupakan bahan makanan yang dapat diolah.');
     });
 
     it('Normal Flow (Fallback Cerdas): menghasilkan rekomendasi resep terstruktur sesuai bahan dapur', async () => {
@@ -162,13 +229,34 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       expect(customRecipes[0].source).toBe('AI-Generated');
     });
 
-    it('harus menyaring resep berdasarkan kategori dengan benar', () => {
+    it('harus menyaring resep berdasarkan kategori dengan benar (mendukung label dengan maupun tanpa emoji)', () => {
       const all = filterRecipesByCategory(CURATED_RECIPES, 'Semua Resep');
       expect(all).toHaveLength(CURATED_RECIPES.length);
 
-      const sehat = filterRecipesByCategory(CURATED_RECIPES, '🥗 Sehat & Sayur');
-      expect(sehat.length).toBeGreaterThan(0);
-      expect(sehat.every(r => r.categoryTags?.includes('🥗 Sehat & Sayur'))).toBe(true);
+      const sehatEmoji = filterRecipesByCategory(CURATED_RECIPES, '🥗 Sehat & Sayur');
+      const sehatPlain = filterRecipesByCategory(CURATED_RECIPES, 'Sehat & Sayur');
+      expect(sehatEmoji.length).toBeGreaterThan(0);
+      expect(sehatPlain).toEqual(sehatEmoji);
+      expect(sehatPlain.every(r => r.categoryTags?.includes('🥗 Sehat & Sayur'))).toBe(true);
+
+      const cepatPlain = filterRecipesByCategory(CURATED_RECIPES, 'Menu Cepat (< 20 Mnt)');
+      expect(cepatPlain.length).toBeGreaterThan(0);
+
+      const rumahanPlain = filterRecipesByCategory(CURATED_RECIPES, 'Masakan Rumahan');
+      expect(rumahanPlain.length).toBeGreaterThan(0);
+      expect(rumahanPlain.every(r => r.categoryTags?.includes('🏠 Masakan Rumahan'))).toBe(true);
+
+      const hematPlain = filterRecipesByCategory(CURATED_RECIPES, 'Hemat / Tanggal Tua');
+      expect(hematPlain.length).toBeGreaterThan(0);
+      expect(hematPlain.every(r => r.categoryTags?.includes('💰 Hemat / Tanggal Tua'))).toBe(true);
+
+      const slowCookRecipe = {
+        ...CURATED_RECIPES[0],
+        id: 'rec-slow-cook',
+        prepTime: '1 Jam 30 Menit',
+        categoryTags: undefined
+      };
+      expect(filterRecipesByCategory([slowCookRecipe], 'Menu Cepat (< 20 Mnt)')).toHaveLength(0);
     });
 
     it('Chatbot Redesign: harus menjamin setiap resep memiliki detail takaran bahan rinci dan informasi nilai gizi', () => {
@@ -186,6 +274,393 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
         expect(r.nutritionFacts!.carbs).toBeTruthy();
         expect(r.nutritionFacts!.fat).toBeTruthy();
       });
+    });
+  });
+
+  describe('AI Visual Studio: Generate Gambar Bahan & Deteksi Foto Resep', () => {
+    it('extractIngredientsFromPrompt harus mengekstrak bahan valid dari prompt deskriptif dan menolak benda non-pangan', () => {
+      const extracted = extractIngredientsFromPrompt(
+        'foto telur ayam dan tahu putih, bawang putih di meja dapur'
+      );
+      expect(extracted).toEqual(['Telur Ayam', 'Tahu Putih', 'Bawang Putih']);
+
+      expect(() => extractIngredientsFromPrompt('foto mio karbu dan gerinda')).toThrow(
+        CulinaryGuardrailError
+      );
+      expect(() => extractIngredientsFromPrompt('semen dan paku')).toThrow(
+        CulinaryGuardrailError
+      );
+      expect(() => extractIngredientsFromPrompt('   ')).toThrow(
+        /minimal satu nama bahan makanan/i
+      );
+    });
+
+    it('generateIngredientImageWithAI harus membuat data gambar SVG bahan masakan yang valid dan menolak bahan non-pangan', async () => {
+      const generated = await generateIngredientImageWithAI('Tempe, Cabai Merah, Bawang Putih');
+
+      expect(generated.id).toMatch(/^img-ing-/);
+      expect(generated.imageUrl.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+      expect(generated.targetIngredients).toEqual(['Tempe', 'Cabai Merah', 'Bawang Putih']);
+      expect(generated.engineName).toBe('BEMAS AI Visual Synthesizer');
+
+      await expect(generateIngredientImageWithAI('mio karbu')).rejects.toThrow(
+        CulinaryGuardrailError
+      );
+    });
+
+    it('detectIngredientsFromImage & detectAndGenerateRecipesFromImage (Offline Vision Fallback) harus mendeteksi bahan foto dan meracik resep yang sesuai', async () => {
+      const generated = await generateIngredientImageWithAI(['Tempe', 'Kecap Manis', 'Cabai Rawit']);
+      const result = await detectAndGenerateRecipesFromImage(generated);
+
+      expect(result.detection.imageId).toBe(generated.id);
+      expect(result.detection.detectedIngredients).toEqual(['Tempe', 'Kecap Manis', 'Cabai Rawit']);
+      expect(result.detection.confidence).toBeGreaterThanOrEqual(90);
+      expect(result.detection.engineName).toBe('BEMAS AI Vision Analyzer');
+      expect(result.detection.freshnessScore).toBeGreaterThanOrEqual(80);
+      expect(result.detection.freshnessLabel).toBeTruthy();
+      expect(result.detection.shelfLifeEstimate).toMatch(/hari/i);
+      expect(result.detection.storageTips).toBeTruthy();
+      expect(result.detection.dishIdeas?.length).toBeGreaterThan(0);
+      expect(result.detection.perIngredientAnalysis).toHaveLength(3);
+
+      expect(result.recipes.length).toBeGreaterThan(0);
+      expect(result.recipes[0].title).toContain('Orek Tempe');
+      expect(result.recipes[0].matchedIngredients).toEqual(['Tempe', 'Kecap Manis', 'Cabai Rawit']);
+    });
+
+    it('detectAndGenerateRecipesFromImage (Online Gemini Vision Mock) harus membaca deteksi Gemini Vision & mendukung guardrail penolakan', async () => {
+      storage.setGeminiApiKey('AIzaSyDummyKeyForVisionTest');
+      const generated = await generateIngredientImageWithAI(['Daging Ayam', 'Wortel Segar']);
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        detectedIngredients: ['Daging Ayam', 'Wortel Segar'],
+                        confidence: 99,
+                        visualSummary: 'Terlihat potongan daging ayam segar dan wortel di atas talenan.',
+                        culinaryNotes: 'Sangat cocok untuk olahan sup atau tumisan gurih.'
+                      })
+                    }
+                  ]
+                }
+              }
+            ]
+          })
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify([
+                        {
+                          title: 'Sup Ayam Wortel Vision AI',
+                          description: 'Sup hangat dari hasil deteksi foto bahan.',
+                          matchedIngredients: ['Daging Ayam', 'Wortel Segar'],
+                          additionalIngredients: ['Bawang Putih', 'Daun Bawang'],
+                          prepTime: '20 Menit',
+                          difficulty: 'Mudah',
+                          servings: 2,
+                          steps: ['Rebus ayam', 'Masukkan wortel dan bumbu']
+                        }
+                      ])
+                    }
+                  ]
+                }
+              }
+            ]
+          })
+        } as Response);
+
+      const res = await detectAndGenerateRecipesFromImage(generated);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(res.detection.engineName).toBe('Google Gemini Vision AI');
+      expect(res.detection.confidence).toBe(99);
+      expect(res.detection.detectedIngredients).toEqual(['Daging Ayam', 'Wortel Segar']);
+      expect(res.recipes[0].title).toBe('Sup Ayam Wortel Vision AI');
+
+      // Uji penolakan guardrail dari Gemini Vision
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      rejected: true,
+                      reason: 'Foto yang terdeteksi menampilkan benda logam non-pangan.'
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      await expect(detectIngredientsFromImage(generated)).rejects.toThrow(
+        'Foto yang terdeteksi menampilkan benda logam non-pangan.'
+      );
+    });
+
+    it('detectAndGenerateRecipesFromImage harus menggabungkan bahan dari banyak foto sekaligus tanpa duplikat dan menolak jika salah satu foto non-pangan', async () => {
+      const img1 = await generateIngredientImageWithAI(['Tempe', 'Cabai Rawit']);
+      const img2 = await generateIngredientImageWithAI(['Kecap Manis', 'Tempe']);
+
+      const result = await detectAndGenerateRecipesFromImage([img1, img2]);
+      expect(result.detection.imageId).toBe(`${img1.id},${img2.id}`);
+      expect(result.detection.detectedIngredients).toEqual([
+        'Tempe',
+        'Cabai Rawit',
+        'Kecap Manis'
+      ]);
+      expect(result.detection.visualSummary).toMatch(/2 foto/i);
+      expect(result.recipes.length).toBeGreaterThan(0);
+      expect(result.recipes[0].title).toContain('Orek Tempe');
+
+      await expect(
+        detectIngredientsFromImage([
+          img1,
+          {
+            id: 'img-nonfood',
+            prompt: 'Foto bahan: Mio Karbu',
+            imageUrl: 'data:image/png;base64,ZmFrZQ==',
+            targetIngredients: ['Mio Karbu'],
+            createdAt: new Date().toISOString(),
+            engineName: 'Foto Unggahan Pengguna'
+          }
+        ])
+      ).rejects.toThrow(CulinaryGuardrailError);
+
+      // Verifikasi mode online mengirimkan semua inlineData gambar sekaligus ke Gemini Vision
+      storage.setGeminiApiKey('AIzaSyDummyMultiPhotoKey');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedIngredients: ['Bayam', 'Wortel'],
+                      confidence: 96,
+                      visualSummary: 'Kombinasi bayam dan wortel dari 2 foto.',
+                      culinaryNotes: 'Cocok untuk sup bening.'
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      const multiRasterRes = await detectIngredientsFromImage([
+        {
+          id: 'p1',
+          prompt: 'Foto bahan: Bayam',
+          imageUrl: 'data:image/png;base64,AAAA',
+          targetIngredients: ['Bayam'],
+          createdAt: new Date().toISOString(),
+          engineName: 'Foto Unggahan Pengguna'
+        },
+        {
+          id: 'p2',
+          prompt: 'Foto bahan: Wortel',
+          imageUrl: 'data:image/jpeg;base64,BBBB',
+          targetIngredients: ['Wortel'],
+          createdAt: new Date().toISOString(),
+          engineName: 'Foto Unggahan Pengguna'
+        }
+      ]);
+
+      expect(multiRasterRes.detectedIngredients).toEqual(['Bayam', 'Wortel']);
+      const payload = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
+
+      // Uji klasifikasi kesegaran Telur Ayam (tidak boleh salah diklasifikasikan sbg daging ayam/sayur)
+      const eggAnalysis = analyzeIngredientsFreshnessAndShelfLife(['Telur Ayam', 'telur ayam']);
+      expect(eggAnalysis.perIngredientAnalysis).toHaveLength(1);
+      expect(eggAnalysis.shelfLifeEstimate).toMatch(/14-21 hari/i);
+      expect(eggAnalysis.storageTips.toLowerCase()).toContain('telur');
+      expect(eggAnalysis.storageTips.toLowerCase()).not.toContain('laci sayur');
+
+      // Uji ketika Gemini Vision mengembalikan detectedIngredients: [] pada foto unggahan
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ detectedIngredients: [] }) }]
+              }
+            }
+          ]
+        })
+      } as Response);
+      await expect(
+        detectIngredientsFromImage({
+          id: 'empty-det',
+          prompt: 'Foto unggahan: IMG_1234.jpg',
+          imageUrl: 'data:image/png;base64,AAAA',
+          targetIngredients: [],
+          createdAt: new Date().toISOString(),
+          engineName: 'Foto Unggahan Pengguna'
+        })
+      ).rejects.toThrow(/Layanan Gemini Vision gagal memeriksa isi foto/i);
+      const inlineParts = payload.contents[0].parts.filter(
+        (p: Record<string, unknown>) => Boolean(p.inlineData)
+      );
+      expect(inlineParts).toHaveLength(2);
+    });
+  });
+
+  describe('Paket 1 Regresi: Guardrail Lokal, Substring Matching, Kamera WA & Fetch Keamanan', () => {
+    it('mengizinkan bahan makanan Indonesia yang mengandung kata non-pangan namun tetap menolak benda non-pangan', () => {
+      const allowedFoods = [
+        'gula pasir',
+        'gula batu',
+        'es batu',
+        'jambu batu',
+        'kayu manis',
+        'ubi kayu',
+        'sayur paku',
+        'roti kasur',
+        'roti bantal',
+        'mie kaca',
+        'pempek kapal selam',
+        'garam meja'
+      ];
+
+      for (const food of allowedFoods) {
+        expect(isNonEdibleItem(food)).toBe(false);
+        const added = addIngredientsToList([], food);
+        expect(added.error).toBeUndefined();
+        expect(added.added).toHaveLength(1);
+      }
+
+      expect(isNonEdibleItem('gula pasir dan semen')).toBe(true);
+      expect(isNonEdibleItem('batu')).toBe(true);
+    });
+
+    it('menolak bypass guardrail berbasis tanda baca, tag HTML, dan karakter zero-width tanpa crash pada null', async () => {
+      expect(isNonEdibleItem('bensin!')).toBe(true);
+      expect(isNonEdibleItem('Bagaimana cara memasak motor?')).toBe(true);
+      expect(isNonEdibleItem('oli-mesin')).toBe(true);
+      expect(isNonEdibleItem('hp/laptop')).toBe(true);
+      expect(isNonEdibleItem('<b>motor</b>')).toBe(true);
+      expect(isNonEdibleItem('mo\u200Btor')).toBe(true);
+
+      await expect(generateRecipesWithAI(['<b>motor</b>'])).rejects.toThrow(CulinaryGuardrailError);
+      await expect(generateRecipesWithAI(['mo\u200Btor'])).rejects.toThrow(CulinaryGuardrailError);
+      await expect(
+        generateRecipesWithAI([null as unknown as string, 'Telur'])
+      ).resolves.toBeInstanceOf(Array);
+    });
+
+    it('tidak salah mencocokkan substring Bayam/Kaldu Ayam/Tepung Terigu/Keju Leleh/Kubis/Selada', async () => {
+      const bayamRecipes = await generateRecipesWithAI(['Bayam']);
+      expect(bayamRecipes[0].title).toContain('Bayam');
+      expect(bayamRecipes[0].title).not.toMatch(/\bayam\b/i);
+
+      const bayamDetailed = ensureRecipeDetails({
+        ...CURATED_RECIPES[0],
+        detailedIngredients: undefined,
+        matchedIngredients: ['Bayam', 'Kaldu Ayam', 'Tepung Terigu', 'Selada', 'Kubis'],
+        additionalIngredients: []
+      });
+      const getAmt = (name: string) =>
+        bayamDetailed.detailedIngredients?.find(i => i.name === name)?.amount;
+
+      expect(getAmt('Bayam')).toBe('1 ikat segar (petik daun)');
+      expect(getAmt('Kaldu Ayam')).toBe('1 sendok teh');
+      expect(getAmt('Tepung Terigu')).not.toBe('200 g (siangi bersih)');
+      expect(getAmt('Selada')).not.toBe('1/2 sendok teh / secukupnya');
+
+      const svgBayam = decodeURIComponent(buildIngredientSceneSvgDataUrl(['Bayam', 'Kubis']));
+      expect(svgBayam).toContain('🥬');
+      expect(svgBayam).not.toContain('🍗');
+      expect(svgBayam).not.toContain('🥔');
+
+      const teriguRecipes = await generateRecipesWithAI(['Tepung Terigu']);
+      expect(teriguRecipes[0].title.toLowerCase()).not.toContain('ikan');
+
+      const kejuRecipes = await generateRecipesWithAI(['Keju Leleh']);
+      expect(kejuRecipes[0].title.toLowerCase()).not.toContain('ikan');
+    });
+
+    it('isGenericCameraFileName mengenali pola nama foto kamera & WhatsApp secara akurat', () => {
+      expect(isGenericCameraFileName('IMG-20261120-WA0001.jpg')).toBe(true);
+      expect(isGenericCameraFileName('WhatsApp Image 2026-11-20 at 14.15.00.jpeg')).toBe(true);
+      expect(isGenericCameraFileName('IMG_20261116.jpg')).toBe(true);
+      expect(isGenericCameraFileName('PXL_20261120_141500.MP.jpg')).toBe(true);
+      expect(isGenericCameraFileName('bayam_segar.png')).toBe(false);
+      expect(isGenericCameraFileName('desain_masjid.png')).toBe(false);
+    });
+
+    it('tidak menyertakan ?key= pada URL Gemini dan membatalkan fetch yang melewati batas waktu', async () => {
+      storage.setGeminiApiKey('AIzaSyHeaderOnlyKey');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify([
+                      {
+                        title: 'Telur Dadar Cepat',
+                        description: 'Telur dadar praktis.',
+                        matchedIngredients: ['Telur'],
+                        additionalIngredients: ['Garam'],
+                        prepTime: '10 Menit',
+                        difficulty: 'Mudah',
+                        servings: 1,
+                        steps: ['Kocok telur dan goreng']
+                      }
+                    ])
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      await generateRecipesWithAI(['Telur', 'Garam']);
+      const calledUrl = String(fetchSpy.mock.calls[0]?.[0] || '');
+      const calledInit = fetchSpy.mock.calls[0]?.[1] as RequestInit;
+      expect(calledUrl).not.toContain('?key=');
+      expect((calledInit.headers as Record<string, string>)['x-goog-api-key']).toBe(
+        'AIzaSyHeaderOnlyKey'
+      );
+
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'));
+            });
+          })
+      );
+
+      await expect(
+        fetchWithTimeout('https://example.com', {}, 15)
+      ).rejects.toThrow(/aborted/i);
     });
   });
 });

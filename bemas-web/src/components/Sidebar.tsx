@@ -1,8 +1,8 @@
 import React from 'react';
-import { Home, ChefHat, MapPin, Heart, LogIn, LogOut } from 'lucide-react';
+import { Home, ChefHat, MapPin, Heart, LogIn, LogOut, ShieldCheck, Crown } from 'lucide-react';
 import { User } from '../types';
 
-export type EssentialTab = 'home' | 'recipe' | 'map' | 'favorites';
+export type EssentialTab = 'home' | 'recipe' | 'pro' | 'map' | 'favorites' | 'report' | 'profile' | 'admin';
 
 interface SidebarProps {
   activeTab: EssentialTab;
@@ -19,20 +19,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNavigateToLogin,
   onLogout
 }) => {
-  const menuItems: { id: EssentialTab; label: string; icon: typeof Home }[] = [
+  const menuItems: { id: EssentialTab; label: string; hint?: string; icon: typeof Home }[] = [
     {
       id: 'home',
-      label: 'Home',
+      label: 'Beranda',
+      hint: 'Masak vs Beli',
       icon: Home
     },
     {
       id: 'recipe',
       label: 'Resep AI',
+      hint: 'Masak Sendiri',
       icon: ChefHat
+    },
+    {
+      id: 'pro',
+      label: 'Rencana',
+      hint: 'Meal Plan 7 Hr',
+      icon: Crown
     },
     {
       id: 'map',
       label: 'Kuliner GIS',
+      hint: 'Beli di Luar',
       icon: MapPin
     },
     {
@@ -42,65 +51,95 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   ];
 
+  if (currentUser?.role === 'admin') {
+    menuItems.push({
+      id: 'admin',
+      label: 'Panel Admin',
+      icon: ShieldCheck
+    });
+  }
+
   return (
-    <aside className="w-[180px] sm:w-[200px] min-w-[180px] sm:min-w-[200px] bg-transparent py-6 pr-4 flex flex-col justify-between shrink-0 hidden md:flex">
-      {/* Navigation Menu Items (Prototype ~50% Scope: 6/11 Use Cases = 54.55%) */}
-      <nav aria-label="Menu Utama" className="space-y-1.5">
-        {menuItems.map(item => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id;
+    <aside className="hidden md:flex sticky top-[72px] self-start h-[calc(100vh-5.5rem)] w-[212px] min-w-[212px] bg-transparent py-6 pr-5 shrink-0">
+      <div className="w-full h-full bg-white/85 backdrop-blur-xs border border-[#E8DDD2] rounded-3xl p-3.5 shadow-[0_6px_24px_-14px_rgba(27,20,17,0.12)] flex flex-col justify-between">
+        <div>
+          <p className="px-3 pt-1 pb-2.5 text-[10px] font-bold uppercase tracking-[0.14em] text-[#63564F]/80">
+            Navigasi
+          </p>
+          {/* Navigation Menu Items */}
+          <nav aria-label="Menu Utama" className="space-y-1">
+            {menuItems.map(item => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
 
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`w-full flex items-center gap-3 px-4 py-3 rounded-2xl font-bold text-sm transition-all text-left ${
-                isActive
-                  ? 'bg-[#FDEEE9] text-[#FF5722]'
-                  : 'text-[#4B5563] hover:text-[#1E1715] hover:bg-orange-50/60 font-semibold'
-              }`}
-            >
-              <Icon
-                className={`w-5 h-5 ${
-                  isActive ? 'text-[#FF5722] stroke-[2.2]' : 'text-[#5E5856] stroke-[1.8]'
-                }`}
-              />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+              const activeStyle =
+                item.id === 'recipe'
+                  ? 'bg-[#1B5E43] text-white shadow-xs'
+                  : item.id === 'map'
+                  ? 'bg-[#D64018] text-white shadow-xs'
+                  : 'bg-[#1B1411] text-[#FAF6F0] shadow-xs';
 
-      {/* Account Session Action */}
-      <div className="pt-4 border-t border-[#F0E5E1]/60">
-        {currentUser ? (
-          <div className="space-y-2">
-            <div className="px-3 py-2 rounded-xl bg-[#FFF8F6] border border-[#F0E5E1] text-[11px]">
-              <div className="font-bold text-[#1E1715] truncate">{currentUser.name}</div>
-              <div className="text-[10px] text-[#FF5722] font-semibold uppercase">
-                {currentUser.role === 'admin' ? 'Admin' : currentUser.role === 'mitra' ? 'Mitra Kuliner' : 'User'}
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl text-[13px] transition-all text-left cursor-pointer ${
+                    isActive
+                      ? `${activeStyle} font-bold`
+                      : 'text-[#63564F] hover:text-[#1B1411] hover:bg-[#FAF6F0] font-semibold'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-white stroke-[2.2]' : 'text-[#63564F] stroke-[1.9]'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.hint && !isActive && (
+                    <span className="text-[9px] font-bold uppercase tracking-wider text-[#63564F]/70 hidden lg:inline">
+                      {item.id === 'recipe' ? 'Masak' : item.id === 'map' ? 'Beli' : ''}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Account Session Action */}
+        <div className="pt-3 border-t border-[#E8DDD2]">
+          {currentUser ? (
+            <div className="space-y-2">
+              <div className="px-3 py-2.5 rounded-2xl bg-[#FAF6F0] border border-[#E8DDD2] text-[11px]">
+                <div className="font-bold text-[#1B1411] truncate">{currentUser.name}</div>
+                <div className="text-[10px] text-[#D64018] font-bold uppercase tracking-wider mt-0.5">
+                  {currentUser.role === 'admin' ? 'Admin' : 'Pengguna'}
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="w-full flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs text-red-600 hover:bg-red-50 font-semibold transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Keluar Akun</span>
+              </button>
             </div>
+          ) : (
             <button
               type="button"
-              onClick={onLogout}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-red-600 hover:bg-red-50 font-semibold transition-colors cursor-pointer"
+              onClick={onNavigateToLogin}
+              className="w-full flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-2xl text-xs bg-[#1B1411] hover:bg-[#D64018] text-white font-bold transition-colors cursor-pointer shadow-xs"
             >
-              <LogOut className="w-4 h-4" />
-              <span>Keluar Akun</span>
+              <LogIn className="w-4 h-4" />
+              <span>Masuk Akun</span>
             </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={onNavigateToLogin}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#786C68] hover:text-[#FF5722] font-semibold transition-colors"
-          >
-            <LogIn className="w-4 h-4" />
-            <span>Masuk Akun</span>
-          </button>
-        )}
+          )}
+        </div>
       </div>
     </aside>
   );

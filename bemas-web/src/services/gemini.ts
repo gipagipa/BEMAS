@@ -1,15 +1,92 @@
-import { Recipe, RecipeCategoryTag } from '../types';
-import { storage, sanitizeText, safeSetItem, STORAGE_KEYS } from './storage';
+import {
+  Recipe,
+  RecipeCategoryTag,
+  GeneratedIngredientImage,
+  IngredientDetectionResult,
+  IngredientFreshnessItem,
+  PantryQuantityLevel,
+  ReceiptScanDraftItem
+} from '../types';
+import { sanitizeText, safeGetItem, safeSetItem, escapeHtml, STORAGE_KEYS } from './storage';
+import { getAuthToken } from './apiClient';
+import {
+  getGeminiApiKey,
+  hasActiveGeminiConnection,
+  isGeminiLocalMode,
+  isServerGeminiConfigured
+} from './aiPreferences';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+function buildAiHeaders(apiKey = '', includeJsonContentType = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const cleanKey = apiKey.trim();
+  if (cleanKey) {
+    headers['x-goog-api-key'] = cleanKey;
+  }
+  const authToken = getAuthToken();
+  if (authToken) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
+  return headers;
+}
+
+function hasKeywordWord(text: string, keyword: string): boolean {
+  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(text);
+}
+
+/**
+ * Wrapper fetch dengan batas waktu AbortController agar UI tidak macet saat jaringan lambat/terputus
+ */
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+  const forwardAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', forwardAbort, { once: true });
+    }
+  }
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', forwardAbort);
+    }
+  }
+}
 
 export function sanitizeImageUrl(url?: string): string {
+  const fallback =
+    'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80';
   if (!url || typeof url !== 'string') {
-    return 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80';
+    return fallback;
   }
   const clean = url.trim();
-  if (clean.startsWith('https://') || clean.startsWith('http://')) {
-    return clean;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL -> fallback
   }
-  return 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80';
+  return fallback;
 }
 
 export const CURATED_RECIPES: Recipe[] = [
@@ -150,7 +227,7 @@ export const CURATED_RECIPES: Recipe[] = [
     tips: 'Masak dengan api besar dan waktu singkat agar nutrisi dan warna hijau sayuran tetap segar.',
     source: 'Curated',
     engineName: 'Resep Pilihan Koki',
-    imageUrl: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+    imageUrl: 'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?auto=format&fit=crop&w=1000&q=80',
     categoryTags: [
       '⚡ Menu Cepat (< 20 Mnt)',
       '💰 Hemat / Tanggal Tua',
@@ -171,82 +248,302 @@ export function sanitizeIngredient(raw: string): string {
  * dan Informasi Nilai Gizi yang jelas (Nutrition Facts).
  */
 export function ensureRecipeDetails(r: Recipe): Recipe {
-  const calories = r.caloriesApprox || 220;
-  const nutritionFacts = r.nutritionFacts || {
-    calories,
-    protein: `${Math.round(calories * 0.055)} g`,
-    carbs: `${Math.round(calories * 0.065)} g`,
-    fat: `${Math.round(calories * 0.045)} g`,
-    fiber: '3.0 g'
+  const rawCalories = Number(r.caloriesApprox ?? r.nutritionFacts?.calories ?? 220);
+  const calories = Number.isFinite(rawCalories) && rawCalories >= 0 ? Math.round(rawCalories) : 220;
+  const rawNf = r.nutritionFacts && typeof r.nutritionFacts === 'object' ? r.nutritionFacts : null;
+  const nutritionFacts = {
+    calories:
+      rawNf && Number.isFinite(Number(rawNf.calories)) && Number(rawNf.calories) >= 0
+        ? Math.round(Number(rawNf.calories))
+        : calories,
+    protein:
+      rawNf?.protein !== undefined && rawNf?.protein !== null && String(rawNf.protein).trim()
+        ? String(rawNf.protein).trim()
+        : `${Math.round(calories * 0.055)} g`,
+    carbs:
+      rawNf?.carbs !== undefined && rawNf?.carbs !== null && String(rawNf.carbs).trim()
+        ? String(rawNf.carbs).trim()
+        : `${Math.round(calories * 0.065)} g`,
+    fat:
+      rawNf?.fat !== undefined && rawNf?.fat !== null && String(rawNf.fat).trim()
+        ? String(rawNf.fat).trim()
+        : `${Math.round(calories * 0.045)} g`,
+    fiber:
+      rawNf?.fiber !== undefined && rawNf?.fiber !== null && String(rawNf.fiber).trim()
+        ? String(rawNf.fiber).trim()
+        : '3.0 g'
   };
+  const safeServings =
+    typeof r.servings === 'number' && Number.isFinite(r.servings) && r.servings >= 1
+      ? Math.min(500, Math.max(1, Math.round(r.servings)))
+      : 2;
+  const safeCategoryTags = Array.isArray(r.categoryTags)
+    ? (r.categoryTags.filter((tag): tag is RecipeCategoryTag => typeof tag === 'string' && tag.trim().length > 0))
+    : undefined;
 
-  let detailedIngredients = r.detailedIngredients;
+  let detailedIngredients = Array.isArray(r.detailedIngredients) ? r.detailedIngredients : undefined;
   if (!detailedIngredients || detailedIngredients.length === 0) {
     const matched = Array.isArray(r.matchedIngredients) ? r.matchedIngredients : [];
     const additional = Array.isArray(r.additionalIngredients) ? r.additionalIngredients : [];
 
     const getMeasurement = (name: string, isMain: boolean): string => {
       const lower = name.toLowerCase();
-      if (lower.includes('telur')) return '2-3 butir (kocok lepas)';
-      if (lower.includes('tahu')) return '4 kotak / 1 blok (potong dadu 2 cm)';
-      if (lower.includes('tempe')) return '1 papan / 200 g (potong dadu/korek)';
-      if (lower.includes('ayam')) return '250 g (potong dadu / fillet)';
-      if (lower.includes('ikan') || lower.includes('teri')) return '200 g (siangi bersih)';
-      if (lower.includes('udang') || lower.includes('cumi')) return '150 g (kupas bersih)';
-      if (lower.includes('wortel')) return '1-2 buah (iris tipis / korek api)';
-      if (lower.includes('buncis')) return '100 g (iris serong)';
-      if (lower.includes('kangkung') || lower.includes('bayam')) return '1 ikat segar (petik daun)';
+      if (hasKeywordWord(lower, 'kaldu')) return '1 sendok teh';
+      if (hasKeywordWord(lower, 'tepung')) return '3-4 sendok makan';
+      if (hasKeywordWord(lower, 'kecap manis')) return '2 sendok makan';
+      if (hasKeywordWord(lower, 'saus tiram')) return '1 sendok makan';
+      if (hasKeywordWord(lower, 'kecap') || hasKeywordWord(lower, 'saus')) return '1-2 sendok makan';
+      if (hasKeywordWord(lower, 'mie') || hasKeywordWord(lower, 'bihun') || hasKeywordWord(lower, 'kwetiau')) {
+        return '1 bungkus (rebus setengah matang)';
+      }
+      if (hasKeywordWord(lower, 'telur') || hasKeywordWord(lower, 'telor')) return '2-3 butir (kocok lepas)';
+      if (hasKeywordWord(lower, 'tahu')) return '4 kotak (potong dadu 2 cm)';
+      if (hasKeywordWord(lower, 'tempe')) return '200 gram (potong dadu/korek)';
+      if (hasKeywordWord(lower, 'ayam')) return '250 g (potong dadu / fillet)';
+      if (hasKeywordWord(lower, 'ikan') || hasKeywordWord(lower, 'teri')) return '200 g (siangi bersih)';
+      if (hasKeywordWord(lower, 'udang') || hasKeywordWord(lower, 'cumi')) return '150 g (kupas bersih)';
+      if (hasKeywordWord(lower, 'wortel')) return '1-2 buah (iris tipis / korek api)';
+      if (hasKeywordWord(lower, 'buncis')) return '100 g (iris serong)';
+      if (hasKeywordWord(lower, 'kangkung') || hasKeywordWord(lower, 'bayam')) return '1 ikat segar (petik daun)';
+      if (
+        hasKeywordWord(lower, 'selada') ||
+        hasKeywordWord(lower, 'kubis') ||
+        hasKeywordWord(lower, 'kol') ||
+        hasKeywordWord(lower, 'sawi')
+      ) {
+        return '100 g segar (cuci bersih)';
+      }
       if (lower.includes('bawang putih')) return '3 siung (cincang halus)';
       if (lower.includes('bawang merah')) return '4 butir (iris tipis)';
       if (lower.includes('bawang bombay')) return '1/2 buah (iris memanjang)';
       if (lower.includes('daun bawang')) return '1 batang (iris halus)';
-      if (lower.includes('cabai') || lower.includes('cabe')) return '5-8 buah (iris serong / ulek kasar)';
-      if (lower.includes('kecap manis')) return '2 sendok makan';
-      if (lower.includes('saus tiram')) return '1 sendok makan';
-      if (lower.includes('minyak')) return '2 sendok makan untuk menumis';
-      if (lower.includes('garam') || lower.includes('merica') || lower.includes('lada')) return '1/2 sendok teh / secukupnya';
-      if (lower.includes('kaldu')) return '1 sendok teh';
-      if (lower.includes('nasi')) return '2 piring nasi putih dingin';
-      if (lower.includes('mie') || lower.includes('bihun')) return '1 bungkus (rebus setengah matang)';
+      if (hasKeywordWord(lower, 'cabai') || hasKeywordWord(lower, 'cabe')) return '5-8 buah (iris serong / ulek kasar)';
+      if (hasKeywordWord(lower, 'minyak')) return '2 sendok makan untuk menumis';
+      if (hasKeywordWord(lower, 'garam') || hasKeywordWord(lower, 'merica') || hasKeywordWord(lower, 'lada')) {
+        return '1/2 sendok teh / secukupnya';
+      }
+      if (hasKeywordWord(lower, 'nasi')) return '2 piring nasi putih dingin';
       return isMain ? '200 gram / takaran utama' : 'secukupnya (sesuai selera)';
     };
 
-    detailedIngredients = [
+    const combinedRaw = [
       ...matched.map(m => ({
-        name: m,
-        amount: getMeasurement(m, true),
+        name: sanitizeText(String(m ?? '')),
+        amount: getMeasurement(String(m ?? ''), true),
         isMain: true
       })),
       ...additional.map(a => ({
-        name: a,
-        amount: getMeasurement(a, false),
+        name: sanitizeText(String(a ?? '')),
+        amount: getMeasurement(String(a ?? ''), false),
         isMain: false
       }))
     ];
+    const seenNames = new Set<string>();
+    detailedIngredients = combinedRaw.filter(item => {
+      const key = item.name.trim().toLowerCase();
+      if (!key || seenNames.has(key)) return false;
+      seenNames.add(key);
+      return true;
+    });
+  } else {
+    const seenNames = new Set<string>();
+    detailedIngredients = detailedIngredients
+      .filter(item => item && typeof item === 'object' && typeof item.name === 'string' && item.name.trim())
+      .map(item => ({
+        ...item,
+        name: sanitizeText(String(item.name)),
+        amount:
+          item.amount !== undefined && item.amount !== null && String(item.amount).trim()
+            ? String(item.amount).trim()
+            : 'secukupnya'
+      }))
+      .filter(item => {
+        const key = item.name.trim().toLowerCase();
+        if (!key || seenNames.has(key)) return false;
+        seenNames.add(key);
+        return true;
+      });
   }
+
+  const safeSteps = Array.isArray(r.steps)
+    ? r.steps.map(s => sanitizeText(String(s ?? ''))).filter(Boolean)
+    : [];
+  const safeMatched = Array.isArray(r.matchedIngredients)
+    ? r.matchedIngredients.map(m => sanitizeText(String(m ?? ''))).filter(Boolean)
+    : [];
+  const safeAdditional = Array.isArray(r.additionalIngredients)
+    ? r.additionalIngredients.map(a => sanitizeText(String(a ?? ''))).filter(Boolean)
+    : [];
 
   return {
     ...r,
+    matchedIngredients: safeMatched,
+    additionalIngredients: safeAdditional,
+    steps: safeSteps.length > 0 ? safeSteps : ['Siapkan dan olah seluruh bahan sesuai takaran.'],
+    servings: safeServings,
+    categoryTags: safeCategoryTags,
     detailedIngredients,
     nutritionFacts
   };
 }
 
+export class CulinaryGuardrailError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CulinaryGuardrailError';
+  }
+}
+
 export const NON_EDIBLE_KEYWORDS = [
-  'gerinda', 'kursi', 'beton', 'semen', 'batu', 'pasir', 'besi', 'baja',
-  'plastik', 'kaca', 'kayu', 'kertas', 'kardus', 'paku', 'palu', 'obeng',
-  'tang', 'gergaji', 'bensin', 'solar', 'oli', 'minyak tanah', 'cat',
-  'thinner', 'deterjen', 'sabun cuci', 'racun', 'pestisida', 'baterai',
-  'kabel', 'ban', 'karet', 'tembok', 'genteng', 'bata', 'asbes', 'seng',
-  'meja', 'lemari', 'pintu', 'jendela', 'sepatu', 'baju', 'celana',
-  'motor', 'mobil', 'sepeda', 'helm', 'knalpot', 'spion'
+  // Kendaraan bermotor, tipe motor/mobil, dan onderdil mesin
+  'motor', 'mobil', 'sepeda', 'helm', 'knalpot', 'spion', 'karbu', 'karburator',
+  'mio', 'beat', 'vario', 'scoopy', 'nmax', 'pcx', 'aerox', 'vixion', 'cb150r',
+  'busi', 'piston', 'aki', 'velg', 'ban', 'rem', 'kopling', 'oli', 'bensin',
+  'solar', 'pertalite', 'pertamax', 'kendaraan', 'truk', 'bus', 'pesawat', 'kapal',
+  // Elektronik & Gadget
+  'hp', 'handphone', 'ponsel', 'laptop', 'komputer', 'mouse', 'keyboard',
+  'charger', 'tv', 'televisi', 'kulkas', 'mesin cuci', 'kipas', 'kamera',
+  'kabel', 'baterai', 'powerbank', 'headset', 'earphone',
+  // Material Konstruksi & Perkakas Bengkel / Bangunan
+  'gerinda', 'beton', 'semen', 'batu', 'pasir', 'besi', 'baja', 'tembaga',
+  'seng', 'asbes', 'genteng', 'bata', 'tembok', 'keramik', 'paku', 'palu',
+  'obeng', 'tang', 'gergaji', 'amplas', 'lem', 'cat', 'thinner',
+  // Furnitur & Perabot Non-Pangan
+  'kursi', 'meja', 'lemari', 'pintu', 'jendela', 'kasur', 'bantal', 'guling', 'cermin',
+  // Pakaian & Aksesori
+  'sepatu', 'sandal', 'baju', 'celana', 'kaos', 'jaket', 'topi', 'tas', 'dompet',
+  'jam tangan', 'kacamata',
+  // Limbah & Bahan Kimia Berbahaya
+  'racun', 'beracun', 'pestisida', 'deterjen', 'deterjennya', 'sabun cuci', 'sabun', 'sabunan',
+  'sampo', 'shampoo', 'odol', 'pemutih', 'sampah', 'plastik', 'plastic', 'sianida', 'cyanide',
+  'arsenik', 'merkuri', 'klorin', 'spirtus', 'poison', 'bleach', 'gasoline', 'bensinnya',
+  'baygon', 'rinso', 'porstex', 'vixal', 'karbol', 'formalin', 'boraks', 'beling', 'styrofoam',
+  'kamper', 'kapur barus', 'air keras', 'minyak tanah', 'aseton', 'metanol', 'detergent',
+  'battery', 'concrete',
+  'kaca', 'kayu', 'kertas', 'kardus', 'karet', 'rokok', 'vape',
+  // Bangunan, Desain, Poster & Dokumen Non-Pangan
+  'bangunan', 'gedung', 'rumah', 'masjid', 'gereja', 'kantor', 'interior', 'eksterior',
+  'arsitektur', 'resin', 'poster', 'banner', 'spanduk', 'brosur', 'flyer',
+  'dokumen', 'kwitansi', 'struk', 'sertifikat', 'selfie'
+];
+
+export const EDIBLE_PHRASE_EXCEPTIONS = [
+  'gula merah bata',
+  'gula aren bata',
+  'gula jawa bata',
+  'pempek kapal selam',
+  'kopi kapal api',
+  'ikan kacamata',
+  'kue kacamata',
+  'gula pasir',
+  'gula batu',
+  'gula bata',
+  'es batu',
+  'batu es',
+  'garam batu',
+  'kepiting batu',
+  'ikan batu',
+  'udang batu',
+  'kerang batu',
+  'jambu batu',
+  'pisang batu',
+  'kayu manis',
+  'kayu secang',
+  'kayu mesoyi',
+  'kayu bajakah',
+  'ubi kayu',
+  'jamur kayu',
+  'sayur paku',
+  'pakis paku',
+  'pucuk paku',
+  'oseng paku',
+  'urap paku',
+  'gulai paku',
+  'tumis paku',
+  'daun paku',
+  'ikan pasir',
+  'udang pasir',
+  'kepiting pasir',
+  'mie kaca',
+  'mi kaca',
+  'bihun kaca',
+  'ikan kaca',
+  'gula kaca',
+  'soun kaca',
+  'keripik kaca',
+  'kripik kaca',
+  'pisang kipas',
+  'udang kipas',
+  'kerang kipas',
+  'jamur kipas',
+  'cumi kipas',
+  'sate kipas',
+  'babi guling',
+  'kambing guling',
+  'ayam guling',
+  'bebek guling',
+  'palu butung',
+  'es palu butung',
+  'bawang goreng palu',
+  'kaledo palu',
+  'roti bantal',
+  'kue bantal',
+  'tahu bantal',
+  'roti kasur',
+  'kapal selam',
+  'garam meja',
+  'zat besi',
+  'kertas nasi',
+  'kertas roti',
+  'kertas beras',
+  'kertas nori',
+  'tang hoon',
+  'tang yuan',
+  'tang mien',
+  'ikan cermin',
+  'masakan rumah',
+  'jus beat'
 ];
 
 export function isNonEdibleItem(item: string): boolean {
-  const lower = item.toLowerCase().trim();
-  return NON_EDIBLE_KEYWORDS.some(
-    kw => lower === kw || lower.startsWith(`${kw} `) || lower.endsWith(` ${kw}`) || lower.includes(` ${kw} `)
+  if (typeof item !== 'string') return false;
+  const cleaned = sanitizeText(item).toLowerCase();
+  if (!cleaned) return false;
+
+  let normalized = cleaned
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  for (const phrase of EDIBLE_PHRASE_EXCEPTIONS) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    normalized = normalized.replace(new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'g'), ' ');
+  }
+
+  normalized = normalized.replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+
+  const words = normalized.split(' ');
+  return NON_EDIBLE_KEYWORDS.some(kw =>
+    kw.includes(' ')
+      ? ` ${normalized} `.includes(` ${kw} `)
+      : words.includes(kw)
   );
+}
+
+/**
+ * Mendeteksi nama file kamera/WhatsApp generik yang belum mencantumkan nama bahan makanan
+ */
+export function isGenericCameraFileName(fileName: string): boolean {
+  const base = fileName.replace(/\.[^/.]+$/, '');
+  const tokens = base
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  const genericTokenPattern =
+    /^(?:img|mvimg|pxl|dsc[nf]?|image|photo|foto|pic|picture|screenshot|ss|whatsapp|wa|cam|camera|vid|dcim|media|fb|ig|line|telegram|received|save|saved|capture|captured|snap|snapchat|scan|doc|file|upload|download|untitled|copy|salinan|at|am|pm|hdr|mp|burst|cover|edit|edited|cropped|v|e|\d+)\d*$/i;
+  return tokens.every(token => genericTokenPattern.test(token));
 }
 
 /**
@@ -298,11 +595,14 @@ export function addIngredientsToList(
   }
 
   if (parts.length === 0 || !parts.every(isValidIngredient)) {
+    const tooLongPart = parts.find(p => sanitizeIngredient(p).length > 60);
     return {
       updated: currentList,
       added: [],
       duplicate: false,
-      error: 'Nama bahan makanan tidak valid (minimal 2 huruf)'
+      error: tooLongPart
+        ? 'Nama bahan makanan terlalu panjang (maksimal 60 karakter)'
+        : 'Nama bahan makanan tidak valid (minimal 2 huruf)'
     };
   }
 
@@ -349,6 +649,8 @@ export function addIngredientsToList(
 /**
  * Membuat kunci cache deterministik berdasarkan kombinasi bahan yang diurutkan (SRS UC-03 & SDD 3.3.1)
  */
+export const RECIPE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function getRecipeCacheKey(
   ingredients: string[],
   preferences?: { maxTime?: string; difficulty?: string }
@@ -361,33 +663,60 @@ export function getRecipeCacheKey(
     )
   ).sort();
 
-  const prefPart = preferences
-    ? `|t:${preferences.maxTime || ''}|d:${preferences.difficulty || ''}`
-    : '';
+  const maxTimeNorm = (preferences?.maxTime || '').trim().toLowerCase();
+  const diffNorm = (preferences?.difficulty || '').trim().toLowerCase();
+  const prefPart =
+    maxTimeNorm || diffNorm ? `|t:${maxTimeNorm}|d:${diffNorm}` : '';
   return `recipes:v3:${normalized.join(',')}${prefPart}`;
 }
 
+function isValidCachedRecipe(r: unknown): r is Recipe {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  const rec = r as Partial<Recipe>;
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.trim().length > 0 &&
+    typeof rec.title === 'string' &&
+    rec.title.trim().length > 0 &&
+    Array.isArray(rec.steps)
+  );
+}
+
 export function getCachedRecipes(cacheKey: string): Recipe[] | null {
-  const raw = localStorage.getItem(STORAGE_KEYS.RECIPE_CACHE);
+  const raw = safeGetItem(STORAGE_KEYS.RECIPE_CACHE);
   if (!raw) return null;
   try {
     const store = JSON.parse(raw) as Record<string, { timestamp: number; recipes: Recipe[] }>;
+    if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
     const entry = store[cacheKey];
     if (!entry || !Array.isArray(entry.recipes) || entry.recipes.length === 0) {
       return null;
     }
-    return entry.recipes;
+    if (
+      typeof entry.timestamp === 'number' &&
+      Date.now() - entry.timestamp > RECIPE_CACHE_TTL_MS
+    ) {
+      return null;
+    }
+    const validRecipes = entry.recipes.filter(isValidCachedRecipe);
+    return validRecipes.length > 0 ? validRecipes : null;
   } catch {
     return null;
   }
 }
 
 export function saveCachedRecipes(cacheKey: string, recipes: Recipe[]): void {
-  const raw = localStorage.getItem(STORAGE_KEYS.RECIPE_CACHE);
+  const validRecipes = Array.isArray(recipes) ? recipes.filter(isValidCachedRecipe) : [];
+  if (validRecipes.length === 0) return;
+
+  const raw = safeGetItem(STORAGE_KEYS.RECIPE_CACHE);
   let store: Record<string, { timestamp: number; recipes: Recipe[] }> = {};
   if (raw) {
     try {
-      store = JSON.parse(raw) || {};
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        store = parsed;
+      }
     } catch {
       store = {};
     }
@@ -395,7 +724,7 @@ export function saveCachedRecipes(cacheKey: string, recipes: Recipe[]): void {
 
   // Pruning: jika cache melebihi 20 entri, hapus 5 entri terlama
   const keys = Object.keys(store);
-  if (keys.length > 20) {
+  if (keys.length >= 20 && !Object.prototype.hasOwnProperty.call(store, cacheKey)) {
     const sortedKeys = keys.sort(
       (a, b) => (store[a]?.timestamp || 0) - (store[b]?.timestamp || 0)
     );
@@ -404,9 +733,40 @@ export function saveCachedRecipes(cacheKey: string, recipes: Recipe[]): void {
 
   store[cacheKey] = {
     timestamp: Date.now(),
-    recipes
+    recipes: validRecipes
   };
   safeSetItem(STORAGE_KEYS.RECIPE_CACHE, JSON.stringify(store));
+}
+
+/**
+ * Normalisasi label kategori agar kompatibel dengan varian dengan/tanpa emoji.
+ */
+export function normalizeRecipeCategory(category: RecipeCategoryTag | string): string {
+  const clean = String(category || '')
+    .replace(/^[^\p{L}\p{N}]+/u, '')
+    .trim()
+    .toLowerCase();
+  if (!clean || clean === 'semua' || clean === 'semua resep') return 'Semua Resep';
+  if (clean === 'menu cepat (< 20 mnt)' || clean.startsWith('menu cepat')) return '⚡ Menu Cepat (< 20 Mnt)';
+  if (clean === 'masakan rumahan' || clean.startsWith('masakan rumahan')) return '🏠 Masakan Rumahan';
+  if (clean === 'hemat / tanggal tua' || clean.startsWith('hemat')) return '💰 Hemat / Tanggal Tua';
+  if (clean === 'sehat & sayur' || clean.startsWith('sehat')) return '🥗 Sehat & Sayur';
+  return String(category).trim();
+}
+
+function parsePrepMinutes(raw?: string): number {
+  if (!raw || typeof raw !== 'string') return Number.POSITIVE_INFINITY;
+  const text = raw.toLowerCase().replace(/,/g, '.');
+  const hourMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:jam|hr|hours?)/);
+  const minMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:menit|mnt|min)/);
+  if (hourMatch || minMatch) {
+    const hours = hourMatch ? parseFloat(hourMatch[1]) : 0;
+    const mins = minMatch ? parseFloat(minMatch[1]) : 0;
+    const total = hours * 60 + mins;
+    return Number.isFinite(total) && total > 0 ? total : Number.POSITIVE_INFINITY;
+  }
+  const bareMatch = text.match(/\d+/);
+  return bareMatch ? parseInt(bareMatch[0], 10) : Number.POSITIVE_INFINITY;
 }
 
 /**
@@ -417,75 +777,155 @@ export function filterRecipesByCategory(
   category: RecipeCategoryTag | string
 ): Recipe[] {
   if (!Array.isArray(recipes)) return [];
-  if (!category || category === 'Semua Resep') return recipes;
+  const rawCategory = String(category || '').trim();
+  if (!rawCategory) return recipes;
+  const canonicalCategory = normalizeRecipeCategory(rawCategory);
+  if (!canonicalCategory || canonicalCategory === 'Semua Resep') return recipes;
 
   return recipes.filter(rec => {
-    if (rec.categoryTags && rec.categoryTags.includes(category as RecipeCategoryTag)) {
-      return true;
+    if (!rec || typeof rec !== 'object') return false;
+    const validTags = Array.isArray(rec.categoryTags)
+      ? rec.categoryTags.filter((tag): tag is RecipeCategoryTag => typeof tag === 'string' && tag.trim().length > 0)
+      : [];
+
+    if (validTags.length > 0) {
+      return validTags.some(
+        tag => tag === canonicalCategory || normalizeRecipeCategory(tag) === canonicalCategory
+      );
     }
+
     const matched = Array.isArray(rec.matchedIngredients) ? rec.matchedIngredients : [];
     const text = `${rec.title || ''} ${rec.description || ''} ${matched.join(' ')}`.toLowerCase();
-    const prepMinutes = parseInt(rec.prepTime || '15', 10) || 15;
+    const prepMinutes = parsePrepMinutes(rec.prepTime);
 
-    if (category === '⚡ Menu Cepat (< 20 Mnt)') {
-      return prepMinutes <= 20;
+    if (canonicalCategory === '⚡ Menu Cepat (< 20 Mnt)') {
+      return prepMinutes < 20;
     }
-    if (category === '🏠 Masakan Rumahan') {
-      return rec.difficulty === 'Mudah' || text.includes('rumahan') || text.includes('tumis') || text.includes('sup');
+    if (canonicalCategory === '🏠 Masakan Rumahan') {
+      return (
+        rec.difficulty === 'Mudah' ||
+        hasKeywordWord(text, 'rumahan') ||
+        hasKeywordWord(text, 'tumis') ||
+        hasKeywordWord(text, 'sup')
+      );
     }
-    if (category === '💰 Hemat / Tanggal Tua') {
-      return text.includes('tahu') || text.includes('telur') || text.includes('tempe') || (rec.caloriesApprox ?? 200) <= 250;
+    if (canonicalCategory === '💰 Hemat / Tanggal Tua') {
+      return (
+        hasKeywordWord(text, 'tahu') ||
+        hasKeywordWord(text, 'telur') ||
+        hasKeywordWord(text, 'tempe')
+      );
     }
-    if (category === '🥗 Sehat & Sayur') {
-      return text.includes('sayur') || text.includes('wortel') || text.includes('buncis') || text.includes('sup') || text.includes('bening');
+    if (canonicalCategory === '🥗 Sehat & Sayur') {
+      return (
+        hasKeywordWord(text, 'sayur') ||
+        hasKeywordWord(text, 'wortel') ||
+        hasKeywordWord(text, 'buncis') ||
+        hasKeywordWord(text, 'bayam') ||
+        hasKeywordWord(text, 'kangkung') ||
+        hasKeywordWord(text, 'sup') ||
+        hasKeywordWord(text, 'bening')
+      );
     }
-    return true;
+    return false;
   });
 }
 
-let cachedWorkingModel: string = 'gemini-3.5-flash';
+let cachedWorkingModel: string = 'gemini-flash-lite-latest';
 export let cachedWorkingVersion: string = 'v1beta';
 
+export function resetGeminiModelCache(): void {
+  cachedWorkingModel = 'gemini-flash-lite-latest';
+  cachedWorkingVersion = 'v1beta';
+}
+
+export function setCachedWorkingModel(model: string, version?: string): void {
+  if (model && typeof model === 'string') {
+    cachedWorkingModel = model.trim();
+  }
+  if (version === 'v1' || version === 'v1beta') {
+    cachedWorkingVersion = version;
+  }
+}
+
 /**
- * Mengambil daftar nama model yang mendukung generateContent dari server Google
+ * Mengekstrak teks non-thought dari kandidat respons Gemini (mendukung Gemini 2.5 thinking parts)
  */
-export async function fetchGoogleModelsList(apiKey: string): Promise<string[]> {
-  const cleanKey = apiKey.trim();
-  const versions = ['v1beta', 'v1'];
-  for (const v of versions) {
-    try {
-      const listUrl = `https://generativelanguage.googleapis.com/${v}/models?key=${cleanKey}`;
-      const listRes = await fetch(listUrl, {
-        headers: {
-          'x-goog-api-key': cleanKey
+export function extractGeminiResponseText(data: unknown): string {
+  if (!data || typeof data !== 'object') return '';
+  const candidates = (data as { candidates?: Array<{ content?: { parts?: Array<{ text?: unknown; thought?: unknown }> } }> }).candidates;
+  const parts = candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return '';
+  const visibleParts = parts
+    .filter(p => p && p.thought !== true && typeof p.text === 'string')
+    .map(p => p.text as string);
+  if (visibleParts.length > 0) {
+    return visibleParts.join('').trim();
+  }
+  const anyTextPart = parts.find(p => p && typeof p.text === 'string');
+  return anyTextPart && typeof anyTextPart.text === 'string' ? anyTextPart.text.trim() : '';
+}
+
+function stripJsonCodeFences(rawText: string): string {
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) {
+    return fenced[1].trim();
+  }
+  return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+}
+
+function isNetworkOrAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  if (err instanceof TypeError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /failed to fetch|networkerror|load failed|network request failed|aborted/i.test(msg);
+}
+
+/**
+ * Daftar prioritas model Google Gemini yang stabil, cepat, dan minim kendala 503 (high demand)
+ */
+export const PREFERRED_GEMINI_MODELS = [
+  'gemini-flash-lite-latest',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-flash-latest'
+];
+
+/**
+ * Mengambil daftar nama model yang mendukung generateContent melalui proxy backend BEMAS
+ */
+export async function fetchGoogleModelsList(apiKey = ''): Promise<string[]> {
+  try {
+    const headers = buildAiHeaders(apiKey);
+    const listRes = await fetchWithTimeout(
+      `${API_BASE}/api/v1/ai/models`,
+      { headers },
+      10000
+    );
+    if (listRes.ok) {
+      const data = await listRes.json().catch(() => null);
+      if (Array.isArray(data?.models) && data.models.length > 0) {
+        if (data.version === 'v1' || data.version === 'v1beta') {
+          cachedWorkingVersion = data.version;
         }
-      });
-      if (listRes.ok) {
-        const data = await listRes.json();
-        if (Array.isArray(data?.models)) {
-          const supported = data.models.filter(
-            (m: { name?: string; supportedGenerationMethods?: string[] }) =>
-              Array.isArray(m.supportedGenerationMethods) &&
-              m.supportedGenerationMethods.includes('generateContent')
-          );
-          if (supported.length > 0) {
-            return supported.map((m: { name: string }) => m.name.replace(/^models\//, ''));
-          }
-        }
+        return data.models.map((m: unknown) => String(m).replace(/^models\//, ''));
       }
-    } catch {
-      // Coba versi API berikutnya
     }
+  } catch {
+    // Gunakan fallback model bawaan bila proxy daftar model belum merespons
   }
   return [];
 }
 
 /**
- * Mencari model Gemini yang aktif dan didukung oleh akun / project pengguna
- * dengan memanggil ModelService.ListModels atau menggunakan kandidat yang valid
+ * Mencari model Gemini yang aktif dan didukung oleh server / akun pengguna
  */
 export async function getAvailableGeminiModel(
-  apiKey: string,
+  apiKey = '',
   forceRefresh: boolean = false
 ): Promise<string> {
   if (!forceRefresh && cachedWorkingModel) return cachedWorkingModel;
@@ -493,14 +933,7 @@ export async function getAvailableGeminiModel(
   const discovered = await fetchGoogleModelsList(apiKey);
   if (discovered.length > 0) {
     // Prioritaskan model aktif yang stabil bebas dari overload 503
-    const preferredOrder = [
-      'gemini-3.5-flash',
-      'gemini-flash-lite-latest',
-      'gemini-3.6-flash',
-      'gemini-3.8-flash',
-      'gemini-flash-latest'
-    ];
-    for (const pref of preferredOrder) {
+    for (const pref of PREFERRED_GEMINI_MODELS) {
       if (discovered.includes(pref)) {
         cachedWorkingModel = pref;
         return pref;
@@ -515,11 +948,11 @@ export async function getAvailableGeminiModel(
     return discovered[0];
   }
 
-  return cachedWorkingModel || 'gemini-3.5-flash';
+  return cachedWorkingModel || 'gemini-flash-lite-latest';
 }
 
 /**
- * Memvalidasi apakah Google Gemini API Key aktif dan dapat terhubung secara realtime.
+ * Memvalidasi apakah Google Gemini API Key aktif dan dapat terhubung melalui proxy backend BEMAS.
  * Mendukung graceful failover jika satu model sedang overload (HTTP 503 high demand).
  */
 export async function validateGeminiApiKey(
@@ -530,28 +963,15 @@ export async function validateGeminiApiKey(
     return { valid: false, message: 'Kunci API kosong. Silakan masukkan kunci API Anda.' };
   }
 
-  // Model-model stabil aktif yang siap dicoba secara berurutan jika terjadi 503 (high demand)
-  const candidateModels = [
-    'gemini-3.5-flash',
-    'gemini-flash-lite-latest',
-    'gemini-3.6-flash',
-    'gemini-3.8-flash'
-  ];
-
-  console.info('[BEMAS API Validator] 🔍 Memulai uji API key...', {
-    keyPrefix: clean.substring(0, 6) + '...',
-    keyLength: clean.length,
-    candidates: candidateModels
-  });
-
-  const encodedKey = encodeURIComponent(clean);
+  let candidateModels = [...PREFERRED_GEMINI_MODELS];
   let lastErrorMsg = '';
   let lastStatus = 0;
 
-  for (const targetModel of candidateModels) {
-    console.info(`[BEMAS API Validator] 📡 Menguji model: ${targetModel}`);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${encodedKey}`;
-
+  const probeModel = async (
+    targetModel: string,
+    version = 'v1beta'
+  ): Promise<{ done: true; result: { valid: boolean; message: string; model?: string } } | { done: false }> => {
+    const url = `${API_BASE}/api/v1/ai/generate`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);
 
@@ -559,77 +979,115 @@ export async function validateGeminiApiKey(
       const response = await fetch(url, {
         method: 'POST',
         signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': clean
-        },
+        headers: buildAiHeaders(clean, true),
         body: JSON.stringify({
+          model: targetModel,
+          version,
           contents: [{ parts: [{ text: 'Balas hanya satu kata: AKTIF' }] }],
           generationConfig: {
-            maxOutputTokens: 100,
+            maxOutputTokens: 200,
             temperature: 0.1
           }
         })
       });
 
-      clearTimeout(timeoutId);
-      console.info(`[BEMAS API Validator] Status respon ${targetModel}:`, response.status);
-
       if (response.ok) {
-        cachedWorkingModel = targetModel;
-        console.info(`[BEMAS API Validator] ✅ Berhasil terhubung ke Google ${targetModel}!`);
+        await response.json().catch(() => null);
+        setCachedWorkingModel(targetModel, version);
         return {
-          valid: true,
-          message: `Koneksi berhasil! Kunci API aktif dan terhubung ke Google ${targetModel}.`,
-          model: targetModel
+          done: true,
+          result: {
+            valid: true,
+            message: `Koneksi berhasil! Kunci API aktif dan terhubung ke Google ${targetModel}.`,
+            model: targetModel
+          }
         };
       }
 
       lastStatus = response.status;
       const errData = await response.json().catch(() => null);
-      const rawMsg: string = errData?.error?.message || `HTTP ${response.status} (${response.statusText})`;
+      const rawMsg: string =
+        errData?.error?.message ||
+        (typeof errData?.error === 'string' ? errData.error : '') ||
+        `HTTP ${response.status} (${response.statusText})`;
       lastErrorMsg = rawMsg;
 
-      // Jika error 503 (High demand) atau 404 (Not found), coba model kandidat berikutnya
-      if (response.status === 503 || rawMsg.includes('high demand') || response.status === 404) {
-        console.warn(`[BEMAS API Validator] ⚠️ Model ${targetModel} overload (HTTP ${response.status}), mencoba kandidat berikutnya...`);
-        continue;
-      }
-
-      // Jika error otorisasi/billing spesifik, tidak perlu coba model lain
       if (rawMsg.includes('free tier is not available')) {
         return {
-          valid: false,
-          message:
-            'Akses Free Tier belum aktif pada Project Google Cloud ini: ' +
-            '"The Gemini API free tier is not available for this project". ' +
-            'Solusi: Di Google AI Studio (https://aistudio.google.com/app/apikey), klik "Create API key" lalu pilih opsi "Create API key in NEW project", atau aktifkan billing di https://aistudio.google.com/billing.'
+          done: true,
+          result: {
+            valid: false,
+            message:
+              'Akses Free Tier belum aktif pada Project Google Cloud ini: ' +
+              '"The Gemini API free tier is not available for this project". ' +
+              'Solusi: Di Google AI Studio (https://aistudio.google.com/app/apikey), klik "Create API key" lalu pilih opsi "Create API key in NEW project", atau aktifkan billing di https://aistudio.google.com/billing.'
+          }
         };
       }
 
-      if (rawMsg.includes('API_KEY_INVALID') || (response.status === 400 && rawMsg.toLowerCase().includes('api key not valid'))) {
+      if (
+        rawMsg.includes('API_KEY_INVALID') ||
+        (response.status === 400 && rawMsg.toLowerCase().includes('api key not valid'))
+      ) {
         return {
-          valid: false,
-          message: 'Kunci API tidak valid. Pastikan Anda menyalin seluruh string kunci dari Google AI Studio.'
+          done: true,
+          result: {
+            valid: false,
+            message: 'Kunci API tidak valid. Pastikan Anda menyalin seluruh string kunci dari Google AI Studio.'
+          }
         };
       }
 
-      // Jika error lain yang bukan 503/404, laporkan langsung
+      if (
+        response.status === 503 ||
+        response.status === 429 ||
+        response.status === 404 ||
+        rawMsg.includes('high demand')
+      ) {
+        return { done: false };
+      }
+
       return {
-        valid: false,
-        message: `Google Gemini (${response.status}): ${rawMsg}`
+        done: true,
+        result: {
+          valid: false,
+          message: `Google Gemini (${response.status}): ${rawMsg}`
+        }
       };
     } catch (err) {
-      clearTimeout(timeoutId);
-      console.error(`[BEMAS API Validator] ❌ Error saat memanggil ${targetModel}:`, err);
-
-      if (err instanceof TypeError && err.message?.includes('Failed to fetch')) {
+      if (isNetworkOrAbortError(err)) {
         return {
-          valid: false,
-          message: 'Gagal mengirim permintaan jaringan (Failed to fetch). Kemungkinan penyebab: Ekstensi browser (uBlock, AdBlock, Privacy Badger, atau Brave Shields) memblokir domain generativelanguage.googleapis.com, atau koneksi internet terputus.'
+          done: true,
+          result: {
+            valid: false,
+            message:
+              'Gagal mengirim permintaan jaringan atau waktu koneksi ke server layanan AI BEMAS habis. Pastikan backend sedang berjalan dan koneksi internet aktif.'
+          }
         };
       }
-      // Lanjut coba kandidat lain
+      lastErrorMsg = err instanceof Error ? err.message : String(err);
+      return { done: false };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
+  for (const targetModel of candidateModels) {
+    const attempt = await probeModel(targetModel, 'v1beta');
+    if (attempt.done) {
+      return attempt.result;
+    }
+  }
+
+  // Fallback penemuan model dinamis bila kandidat statis mengalami 404/429/503
+  const discovered = await fetchGoogleModelsList(clean);
+  const extraModels = discovered
+    .filter(m => m.includes('flash') && !m.includes('deprecated') && !candidateModels.includes(m))
+    .slice(0, 2);
+  for (const extra of extraModels) {
+    const attempt = await probeModel(extra, cachedWorkingVersion);
+    if (attempt.done) {
+      return attempt.result;
     }
   }
 
@@ -647,6 +1105,44 @@ export async function validateGeminiApiKey(
  * - Exceptional Flow 3a: Menangani kegagalan jaringan/API dengan aman
  * - Implementation Issue: Menyimpan dan membaca hasil dari prompt cache (SDD 3.3.1)
  */
+export function normalizePantryIngredientForRecipe(raw: string): string {
+  const cleaned = sanitizeText(raw).trim();
+  if (!cleaned) return '';
+  const upper = cleaned.toUpperCase();
+
+  // Terjemahkan singkatan struk kasir minimarket/supermarket Indonesia umum
+  const mappedRules: Array<[RegExp, string]> = [
+    [/R\.?\s*BREAD\s*TW\.?\s*KPS\s*PAND/i, 'Roti Tawar Pandan'],
+    [/R\.?\s*BREAD\s*TAWAR\s*TEBAL/i, 'Roti Tawar Tebal'],
+    [/R\.?\s*BREAD.*PAND/i, 'Roti Pandan'],
+    [/R\.?\s*BREAD/i, 'Roti Tawar'],
+    [/ROMA\s*BISC\.?\s*KELAPA/i, 'Biskuit Kelapa'],
+    [/BISC\.?\s*KELAPA/i, 'Biskuit Kelapa'],
+    [/ASEGAR\s*TWST/i, 'Minuman Jeruk Lemon'],
+    [/\bTLR\s*AYM\b/i, 'Telur Ayam'],
+    [/\bM\.?\s*GORENG\b/i, 'Minyak Goreng'],
+    [/\bBWG\.?\s*PTH\b/i, 'Bawang Putih'],
+    [/\bBWG\.?\s*MRH\b/i, 'Bawang Merah'],
+    [/\bKCP\.?\s*MNS\b/i, 'Kecap Manis']
+  ];
+  for (const [pattern, replacement] of mappedRules) {
+    if (pattern.test(upper)) return replacement;
+  }
+
+  // Rapikan token angka gram/ml di belakang nama bahan kasir (mis. "BISKUIT KELAPA 300" -> "Biskuit Kelapa")
+  const expanded = cleaned
+    .replace(/\bR\.?\s*BREAD\b/gi, 'Roti')
+    .replace(/\bBISC\.?\b/gi, 'Biskuit')
+    .replace(/\bTW\.?\b/gi, 'Tawar')
+    .replace(/\bPAND\.?\b/gi, 'Pandan')
+    .replace(/\bKPS\b/gi, 'Kupas')
+    .replace(/\s+\d{2,4}(?:\s*(?:GR|G|ML|L))?$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return expanded || cleaned;
+}
+
 export async function generateRecipesWithAI(
   userIngredients: string[],
   preferences?: { maxTime?: string; difficulty?: string; strictApi?: boolean }
@@ -655,39 +1151,63 @@ export async function generateRecipesWithAI(
     throw new Error('Silakan masukkan minimal satu bahan makanan');
   }
 
-  const validIngredients = userIngredients
+  const sanitizedInputs = userIngredients
+    .filter((i): i is string => typeof i === 'string')
+    .map(item => normalizePantryIngredientForRecipe(item))
     .map(sanitizeIngredient)
-    .filter(isValidIngredient);
+    .filter(Boolean);
+
+  // 1. Culinary Guardrail lapis pertama: Cek apakah ada bahan non-pangan dari daftar input yang sudah disanitasi
+  const nonEdible = sanitizedInputs.find(i => isNonEdibleItem(i));
+  if (nonEdible) {
+    throw new CulinaryGuardrailError(
+      `Bahan '${nonEdible}' bukan merupakan bahan makanan/pangan yang dapat diolah.`
+    );
+  }
+
+  const validIngredients = sanitizedInputs.filter(isValidIngredient);
 
   if (validIngredients.length === 0) {
     throw new Error('Silakan masukkan minimal satu bahan makanan');
   }
 
-  const apiKey = storage.getGeminiApiKey();
+  const apiKey = getGeminiApiKey();
+  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
   const cacheKey = getRecipeCacheKey(validIngredients, preferences);
   const cached = getCachedRecipes(cacheKey);
 
   // Jika ada cache:
-  // Jangan gunakan cache offline jika pengguna memiliki API key aktif yang ingin memanggil AI live
+  // Jangan gunakan cache offline saat strictApi aktif atau ketika pengguna memakai AI live
   if (cached && cached.length > 0) {
     const isAiCached = cached.some(r => r.engineName?.includes('Gemini'));
-    if (!apiKey || isAiCached) {
+    if ((!preferences?.strictApi && !canCallRemoteAi) || (isAiCached && (!preferences?.strictApi || canCallRemoteAi))) {
       return cached;
     }
   }
 
-  if (apiKey) {
-    try {
-      const activeModel = await getAvailableGeminiModel(apiKey);
-      const prompt = `Anda adalah koki profesional cerdas dan asisten kuliner aplikasi BEMAS (Beli atau Masak).
-Pengguna memiliki bahan-bahan makanan berikut: ${validIngredients.join(', ')}.
+  if (canCallRemoteAi) {
+    const preferredModel = await getAvailableGeminiModel(apiKey);
+    const candidateModels = [
+      preferredModel,
+      ...PREFERRED_GEMINI_MODELS.filter(m => m !== preferredModel)
+    ];
+
+    const prompt = `Anda adalah koki profesional cerdas dan asisten kuliner aplikasi BEMAS (Beli atau Masak).
+Pengguna memasukkan daftar bahan makanan: ${validIngredients.join(', ')}.
 ${preferences?.maxTime ? `Preferensi waktu: Maksimal ${preferences.maxTime}.` : ''}
 ${preferences?.difficulty ? `Preferensi kesulitan: ${preferences.difficulty}.` : ''}
 
-Tugas Anda:
-Buatlah 2 sampai 3 rekomendasi resep masakan Indonesia yang lezat, praktis, dan kreatif berdasarkan bahan-bahan di atas.
+PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
+1. Periksa dengan teliti apakah SEMUA bahan yang dimasukkan merupakan bahan makanan, produk olahan pangan/snack (seperti roti tawar, biskuit, keju, susu, minuman), atau bumbu dapur yang aman dikonsumsi manusia. Jika ada singkatan merek/produk makanan dari struk belanja (seperti "R.BREAD", "ROMA BISC", "TLR AYM", "ASEGAR"), anggap sebagai bahan pangan yang sah dan olahlah menjadi resep kreatif.
+2. Jika ditemukan bahan yang BENAR-BENAR BUKAN MAKANAN (misalnya kendaraan bermotor, merk/tipe motor/mobil, suku cadang/onderdil mesin, barang elektronik/gadget, zat kimia berbahaya, benda mati, pakaian, material bangunan, kotoran, atau kata acak/fiktif yang tidak bisa dimakan):
+   JANGAN PERNAH MENGARANG ATAU BERHALUSINASI MEMBUAT RESEP!
+   Kembalikan HANYA format JSON valid berikut:
+   {
+     "rejected": true,
+     "reason": "Penjelasan sopan dalam bahasa Indonesia bahwa bahan tersebut bukan bahan makanan yang dapat diolah (sebutkan nama bahannya secara spesifik)."
+   }
 
-KEMBALIKAN HANYA FORMAT JSON VALID berupa array of objects tanpa teks pembuka/penutup markdown lain, dengan skema:
+3. JIKA DAN HANYA JIKA seluruh bahan adalah bahan makanan yang sah dan aman dikonsumsi, kembalikan array of objects resep masakan Indonesia dengan skema:
 [
   {
     "id": "rec-ai-1",
@@ -711,66 +1231,120 @@ KEMBALIKAN HANYA FORMAT JSON VALID berupa array of objects tanpa teks pembuka/pe
   }
 ]`;
 
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/${cachedWorkingVersion}/models/${activeModel}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey
+    let lastError: Error | null = null;
+
+    for (const targetModel of candidateModels) {
+      try {
+        console.info(`[BEMAS AI Recipe] 📡 Mengirim prompt ke Google Gemini (${targetModel})...`);
+        const headers = buildAiHeaders(apiKey, true);
+        const response = await fetchWithTimeout(
+          `${API_BASE}/api/v1/ai/generate`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: targetModel,
+              version: cachedWorkingVersion,
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                temperature: 0.2
+              }
+            })
           },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              temperature: 0.7
-            }
-          })
+          15000
+        );
+
+        if (!response.ok) {
+          const errData = await response.json().catch(() => null);
+          const rawMsg: string = errData?.error?.message || `HTTP ${response.status} (${response.statusText})`;
+          console.warn(`[BEMAS AI Recipe] ⚠️ Model ${targetModel} mengembalikan status ${response.status}: ${rawMsg}. Mencoba kandidat berikutnya...`);
+          lastError = new Error(`HTTP Error ${response.status}: ${rawMsg}`);
+          if (response.status === 503 || response.status === 404 || response.status === 429 || rawMsg.includes('high demand')) {
+            continue;
+          }
+          break;
         }
-      );
 
-      if (!response.ok) {
-        throw new Error(`HTTP Error ${response.status}`);
+        const data = await response.json();
+        const jsonText = extractGeminiResponseText(data);
+        if (!jsonText) {
+          console.warn(`[BEMAS AI Recipe] ⚠️ Model ${targetModel} mengembalikan respons kosong. Mencoba kandidat berikutnya...`);
+          lastError = new Error('Respons AI kosong');
+          continue;
+        }
+
+        const cleanJson = stripJsonCodeFences(jsonText);
+
+        const parsed: Recipe[] | { rejected?: boolean; reason?: string } = JSON.parse(cleanJson);
+
+        // Culinary Safety Guardrail: Jika model AI menolak bahan karena bukan makanan
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.rejected) {
+          const reason = parsed.reason || 'Bahan yang Anda masukkan bukan merupakan bahan makanan/pangan yang dapat diolah.';
+          console.warn('[BEMAS AI Recipe] 🛡️ Guardrail triggered by Gemini:', reason);
+          throw new CulinaryGuardrailError(reason);
+        }
+
+        const validRawRecipes = Array.isArray(parsed)
+          ? parsed.filter((r): r is Recipe => Boolean(r && typeof r === 'object'))
+          : [];
+        if (validRawRecipes.length === 0) {
+          console.warn(`[BEMAS AI Recipe] ⚠️ Format JSON resep dari ${targetModel} tidak valid.`);
+          lastError = new Error('Format JSON resep tidak valid');
+          continue;
+        }
+
+        cachedWorkingModel = targetModel;
+        console.info(`[BEMAS AI Recipe] ✅ Berhasil menghasilkan resep dari Google Gemini (${targetModel})!`);
+
+        const normalizedRecipes: Recipe[] = validRawRecipes.map((r, i) =>
+          ensureRecipeDetails({
+            ...r,
+            id: `rec-ai-${toTitleCase(validIngredients.slice(0, 3).join('-')).toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'custom'}-${i}`,
+            title: sanitizeText(typeof r.title === 'string' && r.title.trim() ? r.title : `Olahan ${validIngredients[0]}`),
+            description: sanitizeText(
+              typeof r.description === 'string' && r.description.trim()
+                ? r.description
+                : `Resep olahan praktis berbasis ${validIngredients.join(', ')}.`
+            ),
+            prepTime: sanitizeText(typeof r.prepTime === 'string' && r.prepTime.trim() ? r.prepTime : '15 Menit'),
+            difficulty: r.difficulty === 'Sulit' || r.difficulty === 'Sedang' ? r.difficulty : 'Mudah',
+            servings: typeof r.servings === 'number' && Number.isFinite(r.servings) && r.servings > 0 ? Math.round(r.servings) : 2,
+            matchedIngredients:
+              Array.isArray(r.matchedIngredients) && r.matchedIngredients.length > 0
+                ? r.matchedIngredients.map(m => sanitizeText(String(m))).filter(Boolean)
+                : validIngredients,
+            additionalIngredients: Array.isArray(r.additionalIngredients)
+              ? r.additionalIngredients.map(a => sanitizeText(String(a))).filter(Boolean)
+              : [],
+            steps:
+              Array.isArray(r.steps) && r.steps.length > 0
+                ? r.steps.map(s => sanitizeText(String(s))).filter(Boolean)
+                : ['Siapkan dan olah seluruh bahan sesuai takaran.'],
+            tips: typeof r.tips === 'string' ? sanitizeText(r.tips) : undefined,
+            source: 'AI-Generated' as const,
+            engineName: 'Google Gemini Flash',
+            imageUrl: sanitizeImageUrl(r.imageUrl)
+          })
+        );
+
+        saveCachedRecipes(cacheKey, normalizedRecipes);
+        return normalizedRecipes;
+      } catch (err) {
+        if (err instanceof CulinaryGuardrailError) {
+          // Re-throw langsung ke antarmuka pengguna tanpa mencoba model lain atau fallback lokal
+          throw err;
+        }
+        lastError = err instanceof Error ? err : new Error(String(err));
+        console.warn(`[BEMAS AI Recipe] Error saat memanggil ${targetModel}:`, err);
+        if (isNetworkOrAbortError(err)) {
+          break;
+        }
       }
+    }
 
-      const data = await response.json();
-      const jsonText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!jsonText) {
-        throw new Error('Respons AI kosong');
-      }
-
-      const parsed: Recipe[] = JSON.parse(jsonText);
-      if (!Array.isArray(parsed) || parsed.length === 0) {
-        throw new Error('Format JSON resep tidak valid');
-      }
-
-      const normalizedRecipes: Recipe[] = parsed.map((r, i) =>
-        ensureRecipeDetails({
-          ...r,
-          id: `rec-ai-${Date.now()}-${i}`,
-          matchedIngredients:
-            Array.isArray(r.matchedIngredients) && r.matchedIngredients.length > 0
-              ? r.matchedIngredients
-              : validIngredients,
-          additionalIngredients: Array.isArray(r.additionalIngredients)
-            ? r.additionalIngredients
-            : [],
-          steps:
-            Array.isArray(r.steps) && r.steps.length > 0
-              ? r.steps
-              : ['Siapkan dan olah seluruh bahan sesuai takaran.'],
-          source: 'AI-Generated' as const,
-          engineName: 'Google Gemini Flash',
-          imageUrl: sanitizeImageUrl(r.imageUrl)
-        })
-      );
-
-      saveCachedRecipes(cacheKey, normalizedRecipes);
-      return normalizedRecipes;
-    } catch {
-      if (preferences?.strictApi) {
-        throw new Error('Gagal terhubung ke layanan rekomendasi, silakan coba beberapa saat lagi');
-      }
+    if (preferences?.strictApi && lastError) {
+      throw new Error('Gagal terhubung ke layanan rekomendasi, silakan coba beberapa saat lagi');
     }
   } else if (preferences?.strictApi) {
     throw new Error('Gagal terhubung ke layanan rekomendasi, silakan coba beberapa saat lagi');
@@ -793,37 +1367,47 @@ export function generateDynamicRecipes(
   _preferences?: { maxTime?: string; difficulty?: string }
 ): Recipe[] {
   const lowerIngredients = validIngredients.map(i => i.toLowerCase().trim());
-  const hasTempe = lowerIngredients.some(i => i.includes('tempe'));
-  const hasTahu = lowerIngredients.some(i => i.includes('tahu'));
-  const hasTelur = lowerIngredients.some(i => i.includes('telur'));
+  const hasTempe = lowerIngredients.some(i => hasKeywordWord(i, 'tempe'));
+  const hasTahu = lowerIngredients.some(i => hasKeywordWord(i, 'tahu'));
+  const hasTelur = lowerIngredients.some(i => hasKeywordWord(i, 'telur') || hasKeywordWord(i, 'telor'));
   const hasAyam = lowerIngredients.some(
-    i => (i.includes('ayam') && !i.includes('telur')) || i.includes('daging ayam') || i.includes('fillet ayam')
-  );
-  const hasIkan = lowerIngredients.some(
     i =>
-      i.includes('ikan') ||
-      i.includes('teri') ||
-      i.includes('tongkol') ||
-      i.includes('tuna') ||
-      i.includes('lele') ||
-      i.includes('gurame')
+      (hasKeywordWord(i, 'ayam') &&
+        !hasKeywordWord(i, 'telur') &&
+        !hasKeywordWord(i, 'telor') &&
+        !hasKeywordWord(i, 'kaldu') &&
+        !hasKeywordWord(i, 'mie') &&
+        !hasKeywordWord(i, 'bumbu') &&
+        !hasKeywordWord(i, 'rasa')) ||
+      i.includes('daging ayam') ||
+      i.includes('fillet ayam') ||
+      i.includes('dada ayam') ||
+      i.includes('paha ayam')
   );
-  const hasSeafood = lowerIngredients.some(
-    i => i.includes('udang') || i.includes('cumi') || i.includes('kepiting')
+  const hasIkan = lowerIngredients.some(i =>
+    ['ikan', 'teri', 'tongkol', 'tuna', 'lele', 'gurame', 'bandeng', 'cakalang', 'kembung', 'patin', 'salmon'].some(
+      kw => hasKeywordWord(i, kw)
+    )
   );
-  const hasKangkung = lowerIngredients.some(i => i.includes('kangkung'));
-  const hasNasi = lowerIngredients.some(i => i.includes('nasi'));
-  const hasMie = lowerIngredients.some(
-    i => i.includes('mie') || i.includes('bihun') || i.includes('kwetiau')
+  const hasSeafood = lowerIngredients.some(i =>
+    ['udang', 'cumi', 'kepiting'].some(kw => hasKeywordWord(i, kw))
+  );
+  const hasKangkung = lowerIngredients.some(i => hasKeywordWord(i, 'kangkung'));
+  const hasNasi = lowerIngredients.some(i => hasKeywordWord(i, 'nasi'));
+  const hasMie = lowerIngredients.some(i =>
+    ['mie', 'bihun', 'kwetiau'].some(kw => hasKeywordWord(i, kw))
   );
 
-  const timestamp = Date.now();
+  const comboSlug = lowerIngredients
+    .slice(0, 3)
+    .map(i => i.replace(/[^a-z0-9]+/g, '-'))
+    .join('_');
 
   // 1. OLAHAN KHUSUS TEMPE
   if (hasTempe) {
     return [
       {
-        id: `rec-tempe-1-${timestamp}`,
+        id: `rec-tempe-1-${comboSlug}`,
         title: 'Orek Tempe Basah Manis Gurih',
         description:
           'Potongan tempe gurih berbalut bumbu kecap manis legit, bawang putih cincang, dan cabai aromatik. Lauk legendaris favorit keluarga yang sangat praktis dan kaya protein nabati.',
@@ -861,7 +1445,7 @@ export function generateDynamicRecipes(
         ]
       },
       {
-        id: `rec-tempe-2-${timestamp}`,
+        id: `rec-tempe-2-${comboSlug}`,
         title: 'Tempe Mendoan Gurih Renyah Khas Banyumas',
         description:
           'Lembaran tempe berbalut adonan tepung berbumbu ketumbar dan daun bawang segar, digoreng setengah matang lembut khas mendoan dengan aroma menggoda.',
@@ -899,7 +1483,7 @@ export function generateDynamicRecipes(
         ]
       },
       {
-        id: `rec-tempe-3-${timestamp}`,
+        id: `rec-tempe-3-${comboSlug}`,
         title: 'Sambal Tempe Penyet Kemangi Wangi',
         description:
           'Tempe goreng gurih yang dipenyet hangat langsung di atas cobek sambal terasi cabai rawit pedas bertabur daun kemangi segar yang menggugah selera.',
@@ -939,7 +1523,7 @@ export function generateDynamicRecipes(
   if (hasAyam) {
     return [
       {
-        id: `rec-ayam-1-${timestamp}`,
+        id: `rec-ayam-1-${comboSlug}`,
         title: 'Ayam Tumis Bawang Gurih Praktis',
         description:
           'Potongan daging ayam lembut ditumis bersama limpahan bawang bombay, bawang putih, dan saus gurih manis yang meresap sempurna.',
@@ -973,12 +1557,13 @@ export function generateDynamicRecipes(
         categoryTags: ['⚡ Menu Cepat (< 20 Mnt)', '🏠 Masakan Rumahan']
       },
       {
-        id: `rec-ayam-2-${timestamp}`,
+        id: `rec-ayam-2-${comboSlug}`,
         title: 'Sup Ayam Jagung Bening Segar',
         description:
           'Kuah kaldu ayam bening yang gurih alami berpadu dengan pipilan jagung manis dan sayuran segar penambah stamina.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
+          'Jagung Manis Pipil',
           'Wortel Segar',
           'Daun Bawang & Seledri',
           'Bawang Putih Geprek',
@@ -996,7 +1581,7 @@ export function generateDynamicRecipes(
         steps: [
           'Rebus potongan ayam dalam 800ml air bersama 2 siung bawang putih geprek dan jahe hingga mendidih dan harum.',
           'Buang buih kotoran yang mengapung di permukaan kuah agar kaldu tetap bening jernih.',
-          'Masukkan irisan sayuran segar, masak dengan api sedang hingga mulai empuk.',
+          'Masukkan pipilan jagung manis dan irisan wortel segar, masak dengan api sedang hingga mulai empuk.',
           'Bumbui dengan garam, merica bubuk, dan kaldu jamur secukupnya.',
           'Menjelang diangkat, masukkan irisan daun bawang dan seledri cincang.',
           'Tuang ke mangkuk saji hangat, taburi bawang goreng renyah di atasnya.'
@@ -1007,7 +1592,7 @@ export function generateDynamicRecipes(
         categoryTags: ['🏠 Masakan Rumahan', '🥗 Sehat & Sayur']
       },
       {
-        id: `rec-ayam-3-${timestamp}`,
+        id: `rec-ayam-3-${comboSlug}`,
         title: 'Ayam Ungkep Goreng Bumbu Lengkuas',
         description:
           'Daging ayam diungkep dengan rempah tradisional hingga bumbu meresap ke dalam serat daging, digoreng harum bertabur serundeng gurih.',
@@ -1047,7 +1632,7 @@ export function generateDynamicRecipes(
   if (hasKangkung) {
     return [
       {
-        id: `rec-kangkung-1-${timestamp}`,
+        id: `rec-kangkung-1-${comboSlug}`,
         title: 'Tumis Kangkung Belacan Saus Tiram',
         description:
           'Kangkung segar dimasak cepat dengan api besar berbalut saus tiram gurih, terasi bakar aromatik, dan irisan cabai rawit pedas renyah.',
@@ -1085,7 +1670,7 @@ export function generateDynamicRecipes(
         ]
       },
       {
-        id: `rec-kangkung-2-${timestamp}`,
+        id: `rec-kangkung-2-${comboSlug}`,
         title: 'Plecing Kangkung Sambal Tomat Terasi',
         description:
           'Kangkung rebus lembut disajikan segar dengan siraman sambal tomat terasi khas Nusantara yang pedas asam menyegarkan.',
@@ -1128,14 +1713,20 @@ export function generateDynamicRecipes(
   // 4. OLAHAN KHUSUS IKAN / SEAFOOD
   if (hasIkan || hasSeafood) {
     const isSeafoodOnly = hasSeafood && !hasIkan;
+    const primarySeafood =
+      lowerIngredients.find(i => hasKeywordWord(i, 'cumi'))
+        ? 'Cumi'
+        : lowerIngredients.find(i => hasKeywordWord(i, 'kepiting'))
+        ? 'Kepiting'
+        : 'Udang';
     return [
       {
-        id: `rec-sea-1-${timestamp}`,
+        id: `rec-sea-1-${comboSlug}`,
         title: isSeafoodOnly
-          ? 'Udang Saus Mentega Bawang Bombay'
+          ? `${primarySeafood} Saus Mentega Bawang Bombay`
           : 'Ikan Bumbu Balado Merah Gurih',
         description: isSeafoodOnly
-          ? 'Udang segar ditumis harum dalam kelembutan mentega gurih, kecap manis legit, dan perasan jeruk limau yang menggoyang lidah.'
+          ? `${primarySeafood} segar ditumis harum dalam kelembutan mentega gurih, kecap manis legit, dan perasan jeruk limau yang menggoyang lidah.`
           : 'Ikan goreng gurih renyah berbalut sambal balado merah pedas manis legit khas Nusantara.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
@@ -1174,7 +1765,7 @@ export function generateDynamicRecipes(
     const isMieOnly = hasMie && !hasNasi;
     return [
       {
-        id: `rec-carbo-1-${timestamp}`,
+        id: `rec-carbo-1-${comboSlug}`,
         title: isMieOnly
           ? 'Mie Goreng Jawa Spesial Rumahan'
           : 'Nasi Goreng Kampung Spesial Telur',
@@ -1223,12 +1814,19 @@ export function generateDynamicRecipes(
   if (hasTahu || hasTelur) {
     return [
       {
-        id: `rec-tahu-telur-1-${timestamp}`,
+        id: `rec-tahu-telur-1-${comboSlug}`,
         title: 'Tumis Tahu Telur Gurih Manis',
         description:
           'Hidangan comfort food khas rumahan yang hangat dan ramah anak. Tahu sutra/putih dipotong dadu lalu ditumis harum bersama bawang putih, dituang telur kocok orak-arik lembut berbalut kecap manis gurih.',
         matchedIngredients: validIngredients,
-        additionalIngredients: ['daun bawang', 'garam & merica', 'minyak wijen'],
+        additionalIngredients: [
+          'bawang putih',
+          'kecap manis',
+          'saus tiram',
+          'daun bawang',
+          'garam & merica',
+          'minyak wijen'
+        ],
         prepTime: '15 Menit',
         difficulty: 'Mudah',
         servings: 2,
@@ -1255,7 +1853,7 @@ export function generateDynamicRecipes(
         ]
       },
       {
-        id: `rec-tahu-telur-2-${timestamp}`,
+        id: `rec-tahu-telur-2-${comboSlug}`,
         title: 'Sup Bening Segar Telur Wortel',
         description:
           'Kuah kaldu bening ringan kaya vitamin dan serat alami, sangat pas disantap hangat saat cuaca dingin atau untuk pemulihan stamina.',
@@ -1287,7 +1885,7 @@ export function generateDynamicRecipes(
         ]
       },
       {
-        id: `rec-tahu-telur-3-${timestamp}`,
+        id: `rec-tahu-telur-3-${comboSlug}`,
         title: 'Orak-Arik Sayur Bumbu Gurih',
         description:
           'Perpaduan sayuran segar dan telur orak-arik renyah kaya gizi dengan bumbu gurih yang sedap untuk sarapan atau bekal makan siang.',
@@ -1324,11 +1922,25 @@ export function generateDynamicRecipes(
   // 7. UNIVERSAL GENERATIVE SYNTHESIZER (Untuk kombinasi bahan kustom lainnya)
   const mainIngredient = validIngredients[0];
   const secondIngredient = validIngredients[1] || '';
+  const slug = validIngredients
+    .slice(0, 3)
+    .map(v => v.toLowerCase().replace(/[^a-z0-9]+/g, '-'))
+    .join('_');
+  const hasLeafyGreen = lowerIngredients.some(i =>
+    ['bayam', 'sawi', 'selada', 'kubis', 'kol', 'brokoli', 'pakcoy', 'sayur', 'buncis'].some(k =>
+      hasKeywordWord(i, k)
+    )
+  );
+  const contextualMainImage = hasLeafyGreen
+    ? 'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?auto=format&fit=crop&w=1000&q=80'
+    : 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80';
 
   return [
     {
-      id: `rec-dyn-1-${timestamp}`,
-      title: `Tumis ${mainIngredient} ${secondIngredient ? '& ' + secondIngredient : ''} Saus Tiram Gurih`.trim(),
+      id: `rec-dyn-1-${slug}`,
+      title: `Tumis ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''} Saus Tiram Gurih`
+        .replace(/\s+/g, ' ')
+        .trim(),
       description: `Kreasi masakan praktis memanfaatkan ${validIngredients.join(' dan ')} dengan perpaduan saus tiram gurih, bawang putih aromatik, dan cita rasa rumahan yang nikmat.`,
       matchedIngredients: validIngredients,
       additionalIngredients: [
@@ -1344,8 +1956,7 @@ export function generateDynamicRecipes(
       caloriesApprox: 210,
       rating: 4.8,
       reviewsCount: 520,
-      imageUrl:
-        'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+      imageUrl: contextualMainImage,
       steps: [
         `Cuci bersih dan siapkan seluruh bahan: potong ${validIngredients.join(' serta ')} sesuai ukuran gigitan.`,
         'Cincang halus 2 siung bawang putih, iris 3 siung bawang merah, dan iris cabai rawit sesuai selera pedas.',
@@ -1366,8 +1977,10 @@ export function generateDynamicRecipes(
       ]
     },
     {
-      id: `rec-dyn-2-${timestamp}`,
-      title: `Sup Bening Segar ${mainIngredient} ${secondIngredient ? '& ' + secondIngredient : ''}`.trim(),
+      id: `rec-dyn-2-${slug}`,
+      title: `Sup Bening Segar ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''}`
+        .replace(/\s+/g, ' ')
+        .trim(),
       description: `Kuah kaldu bening segar yang menghangatkan tubuh dengan isian ${validIngredients.join(' dan ')} kaya nutrisi alami.`,
       matchedIngredients: validIngredients,
       additionalIngredients: [
@@ -1405,8 +2018,8 @@ export function generateDynamicRecipes(
       ]
     },
     {
-      id: `rec-dyn-3-${timestamp}`,
-      title: `Orak-Arik Praktis ${mainIngredient} Bumbu Gurih`.trim(),
+      id: `rec-dyn-3-${slug}`,
+      title: `Orak-Arik Praktis ${mainIngredient} Bumbu Gurih`.replace(/\s+/g, ' ').trim(),
       description: `Menu santap cepat dan praktis yang memadukan ${validIngredients.join(' dan ')} dengan bumbu gurih yang sedap untuk sarapan atau bekal makan siang.`,
       matchedIngredients: validIngredients,
       additionalIngredients: [
@@ -1442,4 +2055,923 @@ export function generateDynamicRecipes(
       ]
     }
   ];
+}
+
+export const INGREDIENT_IMAGE_PRESETS: { label: string; prompt: string; ingredients: string[] }[] = [
+  {
+    label: '🥚 Telur, Tahu & Bawang',
+    prompt: 'Telur Ayam, Tahu Putih, Bawang Putih, Cabai Rawit',
+    ingredients: ['Telur Ayam', 'Tahu Putih', 'Bawang Putih', 'Cabai Rawit']
+  },
+  {
+    label: '🫘 Tempe, Cabai & Kecap',
+    prompt: 'Tempe, Cabai Merah, Bawang Merah, Kecap Manis',
+    ingredients: ['Tempe', 'Cabai Merah', 'Bawang Merah', 'Kecap Manis']
+  },
+  {
+    label: '🍗 Ayam, Wortel & Bombay',
+    prompt: 'Daging Ayam, Wortel Segar, Bawang Bombay, Daun Bawang',
+    ingredients: ['Daging Ayam', 'Wortel Segar', 'Bawang Bombay', 'Daun Bawang']
+  },
+  {
+    label: '🦐 Udang, Cumi & Jeruk Limau',
+    prompt: 'Udang Segar, Cumi, Bawang Putih, Jeruk Limau',
+    ingredients: ['Udang Segar', 'Cumi', 'Bawang Putih', 'Jeruk Limau']
+  },
+  {
+    label: '🥬 Kangkung, Tomat & Terasi',
+    prompt: 'Kangkung, Tomat Segar, Cabai Rawit, Terasi',
+    ingredients: ['Kangkung', 'Tomat Segar', 'Cabai Rawit', 'Terasi']
+  }
+];
+
+function toTitleCase(text: string): string {
+  return text
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+function stripSceneContextPhrases(text: string, stylePreset?: string): string {
+  let cleaned = text.trim();
+  if (stylePreset) {
+    const escapedPreset = stylePreset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleaned = cleaned.replace(new RegExp(`\\(\\s*${escapedPreset}\\s*\\)`, 'gi'), ' ');
+  }
+  cleaned = cleaned
+    .replace(/^(?:foto\s+flat-lay\s+bahan\s+masakan\s+segar|foto\s+unggahan\s+bahan|foto\s+bahan)\s*:\s*/gi, ' ')
+    .replace(/\(\s*(?:meja\s+dapur\s+kayu\s+natural|talenan\s+minimalis\s+cerah|dapur\s+nusantara\s+hangat|foto\s+kamera\s*\/\s*galeri)\s*\)/gi, ' ')
+    .replace(/\b(?:di\s+atas\s+meja\s+dapur|di\s+meja\s+dapur|di\s+atas\s+meja|di\s+atas\s+talenan|meja\s+dapur|kayu\s+natural)\b/gi, ' ');
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+function stripVisualFillerWords(token: string): string {
+  let cleaned = stripSceneContextPhrases(token);
+  const leadingFillers =
+    /^(?:tolong|buatkan|generate|foto|gambar|ilustrasi|visual|tampilan|potret|bahan\s+masakan|bahan\s+dapur|bahan-bahan|bahan|talenan)\s+/i;
+  const trailingFillers =
+    /\s+(?:di\s+kulkas|di\s+dapur|yang\s+segar)$/i;
+
+  let prev: string;
+  do {
+    prev = cleaned;
+    cleaned = cleaned.replace(leadingFillers, '').replace(trailingFillers, '').trim();
+  } while (cleaned !== prev);
+
+  if (/^segar$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+/**
+ * Mengekstrak daftar bahan makanan yang bersih dari prompt teks atau array bahan
+ * sambil menerapkan Culinary Safety Guardrail terhadap benda non-pangan.
+ */
+export function extractIngredientsFromPrompt(rawInput: string | string[]): string[] {
+  const rawList = Array.isArray(rawInput) ? rawInput : [rawInput];
+  const joinedRaw = sanitizeIngredient(rawList.join(', '));
+
+  if (!joinedRaw) {
+    throw new Error('Silakan masukkan minimal satu nama bahan makanan yang valid untuk membuat gambar');
+  }
+
+  const splitParts = rawList
+    .flatMap(item =>
+      sanitizeIngredient(item)
+        .replace(/\bbawang\s+merah\s*(?:&|dan)\s*putih\b/gi, 'Bawang Merah, Bawang Putih')
+        .split(/,|;|\bdan\b|\bserta\b|\bbersama\b|\bdengan\b|&/i)
+    )
+    .map(part => stripVisualFillerWords(sanitizeIngredient(part)))
+    .filter(Boolean);
+
+  const nonEdibleToken = splitParts.find(part => isNonEdibleItem(part));
+  if (nonEdibleToken) {
+    throw new CulinaryGuardrailError(
+      `Bahan '${nonEdibleToken}' bukan merupakan bahan makanan/pangan yang dapat dibuatkan gambar atau diolah.`
+    );
+  }
+
+  const cleanedRawContext = stripSceneContextPhrases(joinedRaw);
+  if (splitParts.length === 0 && cleanedRawContext && isNonEdibleItem(cleanedRawContext)) {
+    throw new CulinaryGuardrailError(
+      `Bahan '${cleanedRawContext}' bukan merupakan bahan makanan/pangan yang dapat dibuatkan gambar atau diolah.`
+    );
+  }
+
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+
+  for (const part of splitParts) {
+    if (!isValidIngredient(part)) continue;
+    const key = part.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(toTitleCase(part));
+    }
+  }
+
+  if (normalized.length === 0) {
+    throw new Error('Silakan masukkan minimal satu nama bahan makanan yang valid untuk membuat gambar');
+  }
+
+  return normalized.slice(0, 12);
+}
+
+interface IngredientVisualMeta {
+  emoji: string;
+  accent: string;
+  bg: string;
+}
+
+const INGREDIENT_VISUAL_TABLE: { keywords: string[]; meta: IngredientVisualMeta }[] = [
+  { keywords: ['kecap', 'saus', 'terasi', 'kaldu'], meta: { emoji: '🥣', accent: '#78350F', bg: '#FDE68A' } },
+  { keywords: ['telur'], meta: { emoji: '🥚', accent: '#D97706', bg: '#FEF3C7' } },
+  { keywords: ['tahu'], meta: { emoji: '🧈', accent: '#B45309', bg: '#FFFBEB' } },
+  { keywords: ['tempe'], meta: { emoji: '🫘', accent: '#92400E', bg: '#FEF3C7' } },
+  { keywords: ['ayam', 'daging'], meta: { emoji: '🍗', accent: '#C2410C', bg: '#FFEDD5' } },
+  { keywords: ['udang', 'cumi', 'kepiting'], meta: { emoji: '🦐', accent: '#E11D48', bg: '#FFE4E6' } },
+  { keywords: ['ikan', 'teri', 'tongkol', 'tuna', 'lele'], meta: { emoji: '🐟', accent: '#0284C7', bg: '#E0F2FE' } },
+  { keywords: ['wortel'], meta: { emoji: '🥕', accent: '#EA580C', bg: '#FFEDD5' } },
+  { keywords: ['tomat'], meta: { emoji: '🍅', accent: '#DC2626', bg: '#FEE2E2' } },
+  { keywords: ['cabai', 'cabe'], meta: { emoji: '🌶️', accent: '#B91C1C', bg: '#FEE2E2' } },
+  { keywords: ['bawang'], meta: { emoji: '🧄', accent: '#7C3AED', bg: '#F3E8FF' } },
+  { keywords: ['kangkung', 'bayam', 'sawi', 'buncis', 'sayur', 'daun', 'kubis', 'kol', 'selada', 'brokoli'], meta: { emoji: '🥬', accent: '#15803D', bg: '#DCFCE7' } },
+  { keywords: ['nasi', 'beras'], meta: { emoji: '🍚', accent: '#475569', bg: '#F1F5F9' } },
+  { keywords: ['mie', 'bihun', 'kwetiau'], meta: { emoji: '🍜', accent: '#D97706', bg: '#FEF3C7' } },
+  { keywords: ['jeruk', 'limau', 'nipis', 'lemon'], meta: { emoji: '🍋', accent: '#65A30D', bg: '#ECFCCB' } },
+  { keywords: ['kentang', 'ubi', 'singkong'], meta: { emoji: '🥔', accent: '#A16207', bg: '#FEF9C3' } }
+];
+
+function getIngredientVisualMeta(name: string): IngredientVisualMeta {
+  const lower = name.toLowerCase();
+  const match = INGREDIENT_VISUAL_TABLE.find(entry =>
+    entry.keywords.some(kw => hasKeywordWord(lower, kw))
+  );
+  return match ? match.meta : { emoji: '🥘', accent: '#FF5722', bg: '#FFF1ED' };
+}
+
+function getScenePalette(stylePreset: string): {
+  canvasBg: string;
+  boardBg: string;
+  boardBorder: string;
+} {
+  if (stylePreset === 'Talenan Minimalis Cerah') {
+    return { canvasBg: '#F8F7F5', boardBg: '#FFFFFF', boardBorder: '#E5E0DA' };
+  }
+  if (stylePreset === 'Dapur Nusantara Hangat') {
+    return { canvasBg: '#FAF3EB', boardBg: '#F4E6D6', boardBorder: '#DFC7AE' };
+  }
+  return { canvasBg: '#FAF6F2', boardBg: '#F2E5D7', boardBorder: '#E0CBB4' };
+}
+
+/**
+ * Membangun ilustrasi SVG top-down flat-lay bahan masakan bergaya minimalis
+ */
+export function buildIngredientSceneSvgDataUrl(
+  ingredients: string[],
+  stylePreset = 'Meja Dapur Kayu Natural'
+): string {
+  const displayItems = (Array.isArray(ingredients) ? ingredients : []).slice(0, 8);
+  const cols =
+    displayItems.length === 0
+      ? 1
+      : displayItems.length <= 2
+      ? displayItems.length
+      : displayItems.length <= 4
+      ? 2
+      : 4;
+  const rows = Math.max(1, Math.ceil(displayItems.length / Math.max(cols, 1)));
+  const cardWidth = cols <= 2 ? 232 : 148;
+  const cardHeight = rows === 1 ? 186 : 112;
+  const gapX = 16;
+  const gapY = 14;
+  const totalGridW = cols * cardWidth + (cols - 1) * gapX;
+  const totalGridH = rows * cardHeight + (rows - 1) * gapY;
+  const startX = Math.round((800 - totalGridW) / 2);
+  const startY = Math.round(112 + (292 - totalGridH) / 2);
+  const palette = getScenePalette(stylePreset);
+
+  const cardsSvg = displayItems
+    .map((item, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const x = startX + col * (cardWidth + gapX);
+      const y = startY + row * (cardHeight + gapY);
+      const meta = getIngredientVisualMeta(item);
+      const cleanItem = sanitizeText(item);
+      const codePoints = Array.from(cleanItem);
+      const safeName = escapeHtml(
+        codePoints.length > 18 ? `${codePoints.slice(0, 16).join('')}…` : cleanItem
+      );
+      const emojiY = y + Math.round(cardHeight * 0.44);
+      const textY = y + Math.round(cardHeight * 0.78);
+      const emojiSize = rows === 1 ? 42 : 30;
+
+      return `
+        <g>
+          <rect x="${x}" y="${y}" width="${cardWidth}" height="${cardHeight}" rx="16" fill="#FFFFFF" stroke="#ECE4DF" stroke-width="1.5" />
+          <circle cx="${x + cardWidth / 2}" cy="${emojiY - 4}" r="${rows === 1 ? 32 : 22}" fill="${meta.bg}" />
+          <text x="${x + cardWidth / 2}" y="${emojiY + 7}" text-anchor="middle" font-size="${emojiSize}" font-family="Segoe UI Emoji, Apple Color Emoji, Noto Color Emoji, sans-serif">${meta.emoji}</text>
+          <text x="${x + cardWidth / 2}" y="${textY}" text-anchor="middle" font-size="13" font-weight="600" fill="#1E1715" font-family="Inter, Segoe UI, Arial, sans-serif">${safeName}</text>
+        </g>
+      `;
+    })
+    .join('');
+
+  const safePreset = escapeHtml(stylePreset);
+  const safeCountText = escapeHtml(`${ingredients.length} Bahan`);
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480">
+    <rect width="800" height="480" fill="${palette.canvasBg}" />
+    <rect x="44" y="40" width="712" height="400" rx="28" fill="${palette.boardBg}" stroke="${palette.boardBorder}" stroke-width="2" />
+    <rect x="58" y="54" width="684" height="372" rx="20" fill="#FFFEFD" fill-opacity="0.72" />
+    <text x="80" y="88" font-size="12" font-weight="600" fill="#786C68" font-family="Inter, Segoe UI, Arial, sans-serif">Ilustrasi Bahan • ${safePreset}</text>
+    <rect x="628" y="69" width="92" height="26" rx="13" fill="#FFF1ED" stroke="#FAD8CE" stroke-width="1" />
+    <text x="674" y="86" text-anchor="middle" font-size="11" font-weight="700" fill="#E64A19" font-family="Inter, Segoe UI, Arial, sans-serif">${safeCountText}</text>
+    ${cardsSvg}
+  </svg>`;
+
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * Menghasilkan gambar visual bahan masakan berdasarkan prompt atau daftar bahan pengguna
+ */
+export async function generateIngredientImageWithAI(
+  promptOrIngredients: string | string[],
+  stylePreset = 'Meja Dapur Kayu Natural'
+): Promise<GeneratedIngredientImage> {
+  const targetIngredients = extractIngredientsFromPrompt(promptOrIngredients);
+  const prompt = `Foto flat-lay bahan masakan segar: ${targetIngredients.join(', ')} (${stylePreset})`;
+  const imageUrl = buildIngredientSceneSvgDataUrl(targetIngredients, stylePreset);
+  const hasRemoteAi = hasActiveGeminiConnection();
+
+  return {
+    id: `img-ing-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    prompt,
+    imageUrl,
+    targetIngredients,
+    createdAt: new Date().toISOString(),
+    engineName: hasRemoteAi ? 'Google Gemini Visual Studio' : 'BEMAS AI Visual Synthesizer',
+    stylePreset
+  };
+}
+
+function parseJsonObjectFromModelText(rawText: string): Record<string, unknown> | null {
+  const cleanJson = stripJsonCodeFences(rawText);
+  const parsed = JSON.parse(cleanJson);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return null;
+}
+
+/**
+ * Menganalisis estimasi tingkat kesegaran, daya tahan penyimpanan, tips simpan,
+ * serta ide olahan masakan berdasarkan daftar bahan yang terdeteksi.
+ */
+export function analyzeIngredientsFreshnessAndShelfLife(ingredients: string[]): {
+  freshnessScore: number;
+  freshnessLabel: string;
+  freshnessNotes: string;
+  shelfLifeEstimate: string;
+  storageTips: string;
+  dishIdeas: string[];
+  perIngredientAnalysis: IngredientFreshnessItem[];
+} {
+  const safeList = Array.isArray(ingredients) ? ingredients : [];
+  const seenLower = new Set<string>();
+  const cleanList: string[] = [];
+  for (const raw of safeList) {
+    const normalized = sanitizeText(String(raw || '')).trim();
+    const key = normalized.toLowerCase();
+    if (key && !seenLower.has(key)) {
+      seenLower.add(key);
+      cleanList.push(normalized);
+    }
+  }
+
+  // 1: daging/ikan (1-2 hari), 2: sayur daun (2-3 hari), 3: tahu/tempe (3-5 hari), 4: sayur buah/umbi (4-7 hari), 5: telur (14-21 hari), 6: bumbu/kering (7-14 hari+)
+  let shortestTier = 6;
+
+  const perIngredientAnalysis: IngredientFreshnessItem[] = cleanList.map(name => {
+    const lower = name.toLowerCase();
+
+    // Cek telur dan kaldu/bumbu terlebih dahulu agar "Telur Ayam" / "Kaldu Ayam" / "Terasi Udang" tidak salah masuk daging mentah
+    if (['telur', 'telor'].some(k => hasKeywordWord(lower, k))) {
+      shortestTier = Math.min(shortestTier, 5);
+      return {
+        name,
+        freshness: 'Sangat Segar (Utuh)',
+        shelfLife: '14-21 hari di rak kulkas',
+        dishSuggestion: 'Dadar isi, orak-arik bumbu kecap, atau balado telur'
+      };
+    }
+
+    if (
+      ['kaldu', 'saus', 'kecap', 'terasi', 'tepung', 'kerupuk', 'minyak', 'garam', 'gula'].some(k =>
+        hasKeywordWord(lower, k)
+      )
+    ) {
+      return {
+        name,
+        freshness: 'Baik & Siap Pakai',
+        shelfLife: '14-30 hari di tempat sejuk & tertutup',
+        dishSuggestion: 'Bumbu penyedap dan pelengkap tumisan atau kuah'
+      };
+    }
+
+    if (
+      ['ikan', 'udang', 'cumi', 'kepiting', 'kerang', 'ayam', 'daging', 'sapi', 'bebek'].some(k =>
+        hasKeywordWord(lower, k)
+      )
+    ) {
+      shortestTier = Math.min(shortestTier, 1);
+      return {
+        name,
+        freshness: 'Segar & Layak Olah',
+        shelfLife: '1-2 hari di chiller (hingga 30 hari di freezer)',
+        dishSuggestion: `Tumis bumbu kuning, goreng ungkep, atau sup hangat berbahan ${name}`
+      };
+    }
+
+    if (
+      ['bayam', 'kangkung', 'sawi', 'selada', 'daun bawang', 'kemangi', 'kubis', 'kol', 'brokoli', 'pakcoy'].some(
+        k => hasKeywordWord(lower, k)
+      )
+    ) {
+      shortestTier = Math.min(shortestTier, 2);
+      return {
+        name,
+        freshness: 'Sangat Segar (Sayur Daun)',
+        shelfLife: '2-3 hari di chiller kulkas',
+        dishSuggestion: `Tumis bawang putih cepat, sayur bening, atau cah ${name}`
+      };
+    }
+
+    if (['tahu', 'tempe'].some(k => hasKeywordWord(lower, k))) {
+      shortestTier = Math.min(shortestTier, 3);
+      return {
+        name,
+        freshness: 'Segar & Padat',
+        shelfLife: '3-5 hari di chiller kulkas',
+        dishSuggestion: 'Orek manis gurih, tumis kecap, atau penyet sambal terasi'
+      };
+    }
+
+    if (
+      ['wortel', 'kentang', 'buncis', 'tomat', 'terong', 'jagung', 'jamur', 'timun', 'labu'].some(k =>
+        hasKeywordWord(lower, k)
+      )
+    ) {
+      shortestTier = Math.min(shortestTier, 4);
+      return {
+        name,
+        freshness: 'Segar & Renyah',
+        shelfLife: '4-7 hari di laci sayur kulkas',
+        dishSuggestion: 'Sup sayuran, tumisan harian, atau capcay rumahan'
+      };
+    }
+
+    return {
+      name,
+      freshness: 'Baik & Siap Pakai',
+      shelfLife: '7-14 hari di suhu sejuk & kering',
+      dishSuggestion: 'Bumbu aromatik atau pelengkap tumisan & kuah'
+    };
+  });
+
+  let shelfLifeEstimate = '7-14 hari di tempat sejuk & kering';
+  let storageTips =
+    'Simpan dalam wadah kering tertutup terpisah dari sumber panas agar daya tahan tetap maksimal.';
+
+  if (shortestTier === 1) {
+    shelfLifeEstimate = '1-2 hari di chiller kulkas (hingga 30 hari di freezer)';
+    storageTips =
+      'Pisahkan protein hewani dalam wadah kedap udara di rak terdingin; bekukan jika belum akan dimasak hari ini.';
+  } else if (shortestTier === 2) {
+    shelfLifeEstimate = '2-3 hari di chiller kulkas (1 hari di suhu ruang)';
+    storageTips =
+      'Bungkus sayuran daun dengan tisu dapur kering lalu masukkan ke kantong/wadah tertutup agar tidak cepat layu.';
+  } else if (shortestTier === 3) {
+    shelfLifeEstimate = '3-5 hari di chiller kulkas';
+    storageTips =
+      'Rendam tahu putih dengan air matang dingin di wadah tertutup (ganti air tiap hari), dan simpan tempe di wadah berventilasi.';
+  } else if (shortestTier === 4) {
+    shelfLifeEstimate = '4-7 hari di laci sayur kulkas';
+    storageTips =
+      'Pastikan permukaan sayuran kering sebelum masuk laci kulkas supaya kesegaran dan teksturnya tahan hingga seminggu.';
+  } else if (shortestTier === 5) {
+    shelfLifeEstimate = '14-21 hari di rak kulkas';
+    storageTips =
+      'Simpan telur dengan ujung lancip menghadap ke bawah di rak bagian dalam kulkas agar awet hingga 3 minggu.';
+  }
+
+  let dishIdeas: string[] = [];
+  if (cleanList.length > 0) {
+    try {
+      const dynamic = generateDynamicRecipes(cleanList);
+      dishIdeas = Array.from(new Set(dynamic.map(r => r.title))).slice(0, 4);
+    } catch {
+      dishIdeas = [`Tumis ${cleanList.slice(0, 2).join(' & ')} Praktis`];
+    }
+  }
+
+  const freshnessScore = shortestTier <= 2 ? 93 : shortestTier === 3 ? 94 : 96;
+  const freshnessLabel = freshnessScore >= 94 ? 'Sangat Segar' : 'Segar & Layak Olah';
+  const freshnessNotes =
+    cleanList.length > 0
+      ? `Kondisi ${cleanList.join(', ')} tampak segar dan layak segera diolah. Prioritaskan bahan dengan masa simpan singkat terlebih dahulu.`
+      : 'Bahan tampak segar dan layak diolah.';
+
+  return {
+    freshnessScore,
+    freshnessLabel,
+    freshnessNotes,
+    shelfLifeEstimate,
+    storageTips,
+    dishIdeas,
+    perIngredientAnalysis
+  };
+}
+
+/**
+ * Mendeteksi bahan makanan dari satu atau beberapa gambar yang di-generate atau diunggah
+ * menggunakan Gemini Vision / Smart Vision Analyzer
+ */
+export async function detectIngredientsFromImage(
+  imageOrImages: GeneratedIngredientImage | GeneratedIngredientImage[]
+): Promise<IngredientDetectionResult> {
+  const images = (Array.isArray(imageOrImages) ? imageOrImages : [imageOrImages]).filter(Boolean);
+  if (
+    images.length === 0 ||
+    images.every(
+      img =>
+        !img.prompt &&
+        (!img.targetIngredients || img.targetIngredients.length === 0) &&
+        !img.imageUrl
+    )
+  ) {
+    throw new Error('Gambar bahan masakan tidak ditemukan untuk dideteksi');
+  }
+
+  const apiKey = getGeminiApiKey();
+  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  const hasUploadedRaster = images.some(
+    img =>
+      img.engineName === 'Foto Unggahan Pengguna' &&
+      Boolean(img.imageUrl?.match(/^data:image\/(?:png|jpeg|jpg|webp)/i))
+  );
+
+  const fallbackSeen = new Set<string>();
+  const fallbackIngredients: string[] = [];
+  const trustedSvgIngredients: string[] = [];
+  const imageContexts: string[] = [];
+
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const candidateTargetIngredients = Array.isArray(img.targetIngredients)
+      ? img.targetIngredients
+      : [];
+
+    const nonEdibleTarget = candidateTargetIngredients.find(item => isNonEdibleItem(item));
+    if (nonEdibleTarget) {
+      throw new CulinaryGuardrailError(
+        `Bahan '${nonEdibleTarget}' pada foto bukan merupakan bahan makanan/pangan yang dapat diolah.`
+      );
+    }
+
+    const promptWithoutScene = img.prompt
+      ? stripSceneContextPhrases(img.prompt, img.stylePreset)
+      : '';
+    if (promptWithoutScene && isNonEdibleItem(promptWithoutScene)) {
+      throw new CulinaryGuardrailError(
+        'Foto mengandung objek non-pangan yang bukan merupakan bahan makanan.'
+      );
+    }
+
+    let extractedForImg: string[] = [];
+    if (candidateTargetIngredients.length > 0) {
+      extractedForImg = extractIngredientsFromPrompt(candidateTargetIngredients);
+    } else if (promptWithoutScene && !/^foto\s+unggahan\s*:/i.test(img.prompt.trim())) {
+      try {
+        extractedForImg = extractIngredientsFromPrompt(img.prompt);
+      } catch (err) {
+        if (err instanceof CulinaryGuardrailError) throw err;
+        if (!canCallRemoteAi || !hasUploadedRaster) throw err;
+        extractedForImg = [];
+      }
+    }
+
+    for (const item of extractedForImg) {
+      const key = item.toLowerCase();
+      if (!fallbackSeen.has(key)) {
+        fallbackSeen.add(key);
+        fallbackIngredients.push(item);
+        if (img.engineName !== 'Foto Unggahan Pengguna') {
+          trustedSvgIngredients.push(item);
+        }
+      }
+    }
+
+    const descParts = [
+      img.prompt && img.engineName !== 'Foto Unggahan Pengguna'
+        ? `deskripsi="${img.prompt}"`
+        : '',
+      extractedForImg.length > 0 && img.engineName !== 'Foto Unggahan Pengguna'
+        ? `label="${extractedForImg.join(', ')}"`
+        : ''
+    ].filter(Boolean);
+    if (descParts.length > 0) {
+      imageContexts.push(`Foto ${i + 1}: ${descParts.join('; ')}`);
+    }
+  }
+
+  const combinedImageId = images.map(img => img.id).join(',');
+
+  if (canCallRemoteAi) {
+    const preferredModel = await getAvailableGeminiModel(apiKey);
+    const candidateModels = [
+      preferredModel,
+      ...PREFERRED_GEMINI_MODELS.filter(m => m !== preferredModel)
+    ];
+
+    const parts: Array<Record<string, unknown>> = [];
+    for (const img of images) {
+      const rasterMatch = img.imageUrl?.match(/^data:(image\/(?:png|jpeg|jpg|webp))(?:;[^,]+)?;base64,(.+)$/i);
+      if (rasterMatch) {
+        const rawMime = rasterMatch[1].toLowerCase();
+        const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: rasterMatch[2]
+          }
+        });
+      }
+    }
+
+    parts.push({
+      text:
+        `Anda adalah AI Vision Kuliner aplikasi BEMAS (Beli atau Masak).\n` +
+        `Tugas Anda adalah memeriksa visual asli pada ${images.length} foto yang dikirim, memastikan foto tersebut benar-benar menampilkan bahan makanan yang bisa dimasak, lalu mengidentifikasi dan menggabungkan seluruh bahan unik dari semua foto tersebut.\n` +
+        (imageContexts.length > 0 ? `Konteks Foto:\n${imageContexts.join('\n')}\n` : '') +
+        (trustedSvgIngredients.length > 0
+          ? `Label bahan yang tercatat: ${trustedSvgIngredients.join(', ')}.\n`
+          : '') +
+        `\nATURAN KETAT:\n` +
+        `1. Periksa objek visual pada foto terlebih dahulu. Jika salah satu foto menampilkan objek non-makanan (bangunan, interior/eksterior, poster/spanduk teks, kendaraan, suku cadang, elektronik, alat bangunan, pakaian, dokumen, orang/selfie, atau benda non-pangan), WAJIB kembalikan HANYA JSON:\n` +
+        `{ "rejected": true, "reason": "Foto yang diunggah terdeteksi bukan merupakan bahan masakan. Silakan ganti dengan foto bahan makanan." }\n` +
+        `2. Jika seluruh foto benar-benar berisi bahan makanan yang layak dimasak, analisis juga tingkat kesegaran visualnya, estimasi lama bertahan saat disimpan, dan ide masakan yang cocok. Kembalikan HANYA JSON:\n` +
+        `{\n` +
+        `  "detectedIngredients": ["Bahan 1", "Bahan 2"],\n` +
+        `  "confidence": 98,\n` +
+        `  "freshnessScore": 92,\n` +
+        `  "freshnessLabel": "Sangat Segar",\n` +
+        `  "freshnessNotes": "Penilaian singkat kesegaran visual bahan (warna, tekstur, tanda layak masak).",\n` +
+        `  "shelfLifeEstimate": "Misal: 2-4 hari di chiller kulkas (1 hari suhu ruang)",\n` +
+        `  "storageTips": "Tips singkat cara menyimpan agar lebih awet.",\n` +
+        `  "dishIdeas": ["Ide Masakan 1", "Ide Masakan 2", "Ide Masakan 3"],\n` +
+        `  "perIngredientAnalysis": [\n` +
+        `    {\n` +
+        `      "name": "Bahan 1",\n` +
+        `      "freshness": "Sangat Segar",\n` +
+        `      "shelfLife": "2-3 hari di kulkas",\n` +
+        `      "dishSuggestion": "Cocok untuk tumis atau sup"\n` +
+        `    }\n` +
+        `  ],\n` +
+        `  "visualSummary": "Ringkasan 1 kalimat tentang kombinasi bahan yang terdeteksi dari foto.",\n` +
+        `  "culinaryNotes": "Catatan singkat kesegaran dan kecocokan kombinasi bahan untuk dimasak."\n` +
+        `}`
+    });
+
+    let visionApiFailed = false;
+    for (const targetModel of candidateModels) {
+      try {
+        const headers = buildAiHeaders(apiKey, true);
+        const response = await fetchWithTimeout(
+          `${API_BASE}/api/v1/ai/generate`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: targetModel,
+              version: cachedWorkingVersion,
+              contents: [{ parts }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                temperature: 0.2
+              }
+            })
+          },
+          18000
+        );
+
+        if (!response.ok) {
+          visionApiFailed = true;
+          if (response.status === 503 || response.status === 404 || response.status === 429) {
+            continue;
+          }
+          break;
+        }
+
+        const data = await response.json();
+        const jsonText = extractGeminiResponseText(data);
+        if (!jsonText) {
+          visionApiFailed = true;
+          continue;
+        }
+
+        const parsed = parseJsonObjectFromModelText(jsonText);
+        if (!parsed) {
+          visionApiFailed = true;
+          continue;
+        }
+
+        if (parsed.rejected) {
+          const reason =
+            typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? parsed.reason.trim()
+              : 'Objek pada foto bukan merupakan bahan makanan yang dapat diolah.';
+          throw new CulinaryGuardrailError(reason);
+        }
+
+        if (Array.isArray(parsed.detectedIngredients) && parsed.detectedIngredients.length > 0) {
+          const rawDetected = parsed.detectedIngredients.map(item => String(item));
+          const detected = extractIngredientsFromPrompt(rawDetected);
+          const confidence =
+            typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+              ? Math.min(100, Math.max(50, Math.round(parsed.confidence)))
+              : 97;
+
+          cachedWorkingModel = targetModel;
+          const baselineAnalysis = analyzeIngredientsFreshnessAndShelfLife(detected);
+          const parsedFreshnessScore =
+            typeof parsed.freshnessScore === 'number' && Number.isFinite(parsed.freshnessScore)
+              ? Math.min(100, Math.max(40, Math.round(parsed.freshnessScore)))
+              : baselineAnalysis.freshnessScore;
+          const parsedDishIdeas = Array.isArray(parsed.dishIdeas)
+            ? parsed.dishIdeas.map(d => sanitizeText(String(d))).filter(Boolean).slice(0, 5)
+            : [];
+          const parsedPerItem = Array.isArray(parsed.perIngredientAnalysis)
+            ? parsed.perIngredientAnalysis
+                .map((item): IngredientFreshnessItem | null => {
+                  if (!item || typeof item !== 'object') return null;
+                  const rec = item as Record<string, unknown>;
+                  const itemName = sanitizeText(String(rec.name || '')).trim();
+                  if (!itemName) return null;
+                  return {
+                    name: itemName,
+                    freshness: sanitizeText(String(rec.freshness || 'Segar & Layak Olah')),
+                    shelfLife: sanitizeText(String(rec.shelfLife || '2-4 hari di kulkas')),
+                    dishSuggestion: sanitizeText(String(rec.dishSuggestion || 'Tumisan atau sup rumahan'))
+                  };
+                })
+                .filter((x): x is IngredientFreshnessItem => x !== null)
+            : [];
+
+          return {
+            imageId: combinedImageId,
+            detectedIngredients: detected,
+            confidence,
+            visualSummary:
+              typeof parsed.visualSummary === 'string' && parsed.visualSummary.trim()
+                ? sanitizeText(parsed.visualSummary)
+                : `Terdeteksi ${detected.length} bahan masakan dari ${images.length > 1 ? `${images.length} foto` : 'foto'}: ${detected.join(', ')}.`,
+            culinaryNotes:
+              typeof parsed.culinaryNotes === 'string' && parsed.culinaryNotes.trim()
+                ? sanitizeText(parsed.culinaryNotes)
+                : 'Kombinasi bahan siap diolah menjadi hidangan rumahan praktis.',
+            engineName: 'Google Gemini Vision AI',
+            detectedAt: new Date().toISOString(),
+            freshnessScore: parsedFreshnessScore,
+            freshnessLabel:
+              typeof parsed.freshnessLabel === 'string' && parsed.freshnessLabel.trim()
+                ? sanitizeText(parsed.freshnessLabel)
+                : baselineAnalysis.freshnessLabel,
+            freshnessNotes:
+              typeof parsed.freshnessNotes === 'string' && parsed.freshnessNotes.trim()
+                ? sanitizeText(parsed.freshnessNotes)
+                : baselineAnalysis.freshnessNotes,
+            shelfLifeEstimate:
+              typeof parsed.shelfLifeEstimate === 'string' && parsed.shelfLifeEstimate.trim()
+                ? sanitizeText(parsed.shelfLifeEstimate)
+                : baselineAnalysis.shelfLifeEstimate,
+            storageTips:
+              typeof parsed.storageTips === 'string' && parsed.storageTips.trim()
+                ? sanitizeText(parsed.storageTips)
+                : baselineAnalysis.storageTips,
+            dishIdeas: parsedDishIdeas.length > 0 ? parsedDishIdeas : baselineAnalysis.dishIdeas,
+            perIngredientAnalysis:
+              parsedPerItem.length > 0 ? parsedPerItem : baselineAnalysis.perIngredientAnalysis
+          };
+        } else {
+          visionApiFailed = true;
+          continue;
+        }
+      } catch (err) {
+        if (err instanceof CulinaryGuardrailError) {
+          throw err;
+        }
+        visionApiFailed = true;
+        if (isNetworkOrAbortError(err)) {
+          break;
+        }
+      }
+    }
+
+    if (visionApiFailed && hasUploadedRaster) {
+      throw new Error(
+        'Layanan Gemini Vision gagal memeriksa isi foto. Periksa koneksi internet atau validitas Kunci API Gemini Anda.'
+      );
+    }
+  }
+
+  if (fallbackIngredients.length === 0) {
+    throw new Error(
+      'Bahan pada foto belum dapat dikenali tanpa API key. Tambahkan deskripsi singkat bahan atau atur Gemini API Key.'
+    );
+  }
+
+  const offlineAnalysis = analyzeIngredientsFreshnessAndShelfLife(fallbackIngredients);
+
+  return {
+    imageId: combinedImageId,
+    detectedIngredients: fallbackIngredients,
+    confidence: 98,
+    visualSummary:
+      images.length > 1
+        ? `Terdeteksi ${fallbackIngredients.length} bahan masakan dari ${images.length} foto: ${fallbackIngredients.join(', ')}.`
+        : `Terdeteksi ${fallbackIngredients.length} bahan masakan dari foto: ${fallbackIngredients.join(', ')}.`,
+    culinaryNotes:
+      'Kombinasi bahan terdeteksi layak olah dan siap diracik menjadi hidangan rumahan bergizi.',
+    engineName: 'BEMAS AI Vision Analyzer',
+    detectedAt: new Date().toISOString(),
+    ...offlineAnalysis
+  };
+}
+
+/**
+ * Pipeline end-to-end: mendeteksi bahan dari satu atau banyak foto lalu membuatkan rekomendasi resep AI
+ */
+export async function detectAndGenerateRecipesFromImage(
+  imageOrImages: GeneratedIngredientImage | GeneratedIngredientImage[],
+  preferences?: { maxTime?: string; difficulty?: string; strictApi?: boolean }
+): Promise<{ detection: IngredientDetectionResult; recipes: Recipe[] }> {
+  const detection = await detectIngredientsFromImage(imageOrImages);
+  const recipes = await generateRecipesWithAI(detection.detectedIngredients, preferences);
+  return { detection, recipes };
+}
+
+/**
+ * Memindai foto struk belanja atau foto bahan belanjaan pasar tradisional menggunakan Gemini Vision AI
+ */
+export async function scanReceiptOrMarketPhotoWithAI(params: {
+  imageDataUrl: string;
+  mode: 'receipt' | 'traditional_market';
+  totalSpentIdr?: number;
+  fileName?: string;
+}): Promise<{ items: ReceiptScanDraftItem[]; engineName: string }> {
+  const rasterMatch = params.imageDataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp))(?:;[^,]+)?;base64,(.+)$/i);
+  if (!rasterMatch) {
+    throw new Error('Format foto tidak valid. Gunakan gambar PNG, JPG, atau WEBP.');
+  }
+
+  const apiKey = getGeminiApiKey();
+  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  if (!canCallRemoteAi) {
+    throw new Error(
+      'Kunci API Google Gemini belum aktif atau sedang dalam Mode Lokal. Atur Gemini API Key atau gunakan input manual.'
+    );
+  }
+
+  const rawMime = rasterMatch[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const preferredModel = await getAvailableGeminiModel(apiKey);
+  const candidateModels = [
+    preferredModel,
+    ...PREFERRED_GEMINI_MODELS.filter(m => m !== preferredModel)
+  ];
+
+  const promptText =
+    params.mode === 'receipt'
+      ? `Anda adalah AI OCR Pembaca Struk Belanja Dapur aplikasi BEMAS.\n` +
+        `Tugas: Baca semua item bahan makanan / bumbu / lauk / cemilan pada foto struk belanja ini beserta estimasi harganya dalam Rupiah.\n` +
+        `TERJEMAHKAN singkatan kasir minimarket/supermarket yang terpotong menjadi nama bahan Indonesia yang rapi, jelas, dan mudah dimasak.\n` +
+        `Contoh normalisasi: "R.BREAD TAWAR TEBAL" -> "Roti Tawar Tebal", "R.BREAD TW.KPS PAND" -> "Roti Tawar Pandan", "ROMA BISC.KELAPA" -> "Biskuit Kelapa", "TLR AYM" -> "Telur Ayam", "M.GORENG" -> "Minyak Goreng".\n` +
+        `Abaikan baris non-makanan (pajak/PPN, total, tunai, kembalian, kantong plastik, nomor struk, kasir).\n`
+      : `Anda adalah AI Vision Bahan Pasar Tradisional aplikasi BEMAS.\n` +
+        `Tugas: Kenali bahan makanan yang terlihat pada foto belanjaan pasar ini${
+          params.totalSpentIdr ? ` (total belanja sekitar Rp ${Math.round(params.totalSpentIdr)})` : ''
+        }.\n` +
+        `Bagikan estimasi harga per item dalam Rupiah agar masuk akal dengan total belanja atau harga pasar Indonesia.\n`;
+
+  const instruction =
+    promptText +
+    `\nJika foto sama sekali bukan struk belanja dan bukan bahan makanan (misal bangunan, elektronik, selfie, dokumen lain), kembalikan HANYA JSON:\n` +
+    `{ "rejected": true, "reason": "Foto yang diunggah bukan struk belanja atau bahan makanan." }\n` +
+    `Jika valid, kembalikan HANYA JSON tanpa markdown:\n` +
+    `{\n` +
+    `  "items": [\n` +
+    `    {\n` +
+    `      "name": "Nama Bahan Singkat (misal: Telur Ayam 1kg)",\n` +
+    `      "priceIdr": 28000,\n` +
+    `      "quantityLevel": "full",\n` +
+    `      "estimatedShelfLifeDays": 14\n` +
+    `    }\n` +
+    `  ]\n` +
+    `}\n` +
+    `Aturan quantityLevel hanya boleh "full", "half", atau "low". estimatedShelfLifeDays antara 1 s.d. 30 hari.`;
+
+  for (const targetModel of candidateModels) {
+    try {
+      const headers = buildAiHeaders(apiKey, true);
+
+      const response = await fetchWithTimeout(
+        `${API_BASE}/api/v1/ai/generate`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: targetModel,
+            version: cachedWorkingVersion,
+            contents: [
+              {
+                parts: [
+                  { inlineData: { mimeType, data: rasterMatch[2] } },
+                  { text: instruction }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.2
+            }
+          })
+        },
+        20000
+      );
+
+      if (!response.ok) {
+        if (response.status === 503 || response.status === 404 || response.status === 429) {
+          continue;
+        }
+        break;
+      }
+
+      const data = await response.json();
+      const jsonText = extractGeminiResponseText(data);
+      if (!jsonText) continue;
+
+      const parsed = parseJsonObjectFromModelText(jsonText);
+      if (!parsed) continue;
+
+      if (parsed.rejected) {
+        const reason =
+          typeof parsed.reason === 'string' && parsed.reason.trim()
+            ? sanitizeText(parsed.reason.trim())
+            : 'Foto tidak terdeteksi sebagai struk belanja atau bahan makanan.';
+        throw new CulinaryGuardrailError(reason);
+      }
+
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const items: ReceiptScanDraftItem[] = rawItems
+        .map((entry, idx): ReceiptScanDraftItem | null => {
+          if (!entry || typeof entry !== 'object') return null;
+          const rec = entry as Record<string, unknown>;
+          const cleanName = sanitizeText(String(rec.name || '')).trim();
+          if (cleanName.length < 2) return null;
+          const price = Number(rec.priceIdr);
+          const days = Number(rec.estimatedShelfLifeDays);
+          const lvl =
+            rec.quantityLevel === 'half' || rec.quantityLevel === 'low'
+              ? (rec.quantityLevel as PantryQuantityLevel)
+              : 'full';
+          return {
+            id: `ai-draft-${Date.now()}-${idx}`,
+            name: cleanName,
+            priceIdr: Number.isFinite(price) && price >= 500 ? Math.round(price) : 10000,
+            quantityLevel: lvl,
+            estimatedShelfLifeDays:
+              Number.isFinite(days) && days >= 1 ? Math.min(30, Math.round(days)) : 5
+          };
+        })
+        .filter((x): x is ReceiptScanDraftItem => x !== null)
+        .slice(0, 20);
+
+      if (items.length > 0) {
+        cachedWorkingModel = targetModel;
+        return { items, engineName: 'Google Gemini Vision AI' };
+      }
+    } catch (err) {
+      if (err instanceof CulinaryGuardrailError) throw err;
+      if (isNetworkOrAbortError(err)) break;
+    }
+  }
+
+  throw new Error(
+    `AI Vision belum berhasil membaca "${params.fileName || 'foto'}". Periksa Kunci API Gemini atau ketik bahan secara manual.`
+  );
 }

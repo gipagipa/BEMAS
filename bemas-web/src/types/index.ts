@@ -46,6 +46,7 @@ export interface CulinaryPlace {
   menuList: MenuItem[];
   priceRange: 'Murah' | 'Sedang' | 'Mahal';
   isVerified?: boolean;
+  deletedAt?: string | null;
 }
 
 export type RecipeCategoryTag =
@@ -115,6 +116,222 @@ export interface ChatMessage {
   timestamp: string;
   suggestions?: string[];
   relatedRecipe?: Recipe;
+}
+
+export interface GeneratedIngredientImage {
+  id: string;
+  prompt: string;
+  imageUrl: string;
+  targetIngredients: string[];
+  createdAt: string;
+  engineName: string;
+  stylePreset?: string;
+}
+
+export interface IngredientFreshnessItem {
+  name: string;
+  freshness: string;
+  shelfLife: string;
+  dishSuggestion: string;
+}
+
+export interface IngredientDetectionResult {
+  imageId: string;
+  detectedIngredients: string[];
+  confidence: number;
+  visualSummary: string;
+  culinaryNotes: string;
+  engineName: string;
+  detectedAt: string;
+  freshnessScore?: number;
+  freshnessLabel?: string;
+  freshnessNotes?: string;
+  shelfLifeEstimate?: string;
+  storageTips?: string;
+  dishIdeas?: string[];
+  perIngredientAnalysis?: IngredientFreshnessItem[];
+}
+
+export type IssueReportCategory =
+  | 'Bug / Error Aplikasi'
+  | 'Data Kuliner Tidak Akurat'
+  | 'Kendala Resep AI'
+  | 'Kendala Peta / GPS'
+  | 'Saran & Lainnya';
+
+export type IssueReportStatus = 'Baru' | 'Diproses' | 'Selesai';
+
+export interface IssueReport {
+  id: string;
+  userId?: string | null;
+  name: string;
+  email: string;
+  category: IssueReportCategory;
+  subject: string;
+  description: string;
+  status: IssueReportStatus;
+  adminReply?: string;
+  repliedAt?: string;
+  emailSentAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PlanTier = 'free' | 'trial' | 'pro';
+export type SubscriptionPackageId = 'trial_7d' | 'monthly_15k' | 'semester_59k';
+export type SubscriptionStatus = 'free' | 'trialing' | 'active' | 'cancelled' | 'expired';
+export type PantryQuantityLevel = 'full' | 'half' | 'low' | 'empty';
+export type MealPlanStatus = 'pending' | 'unconfirmed' | 'cooked' | 'dined_out' | 'skipped';
+
+export interface PantryItem {
+  id: string;
+  name: string;
+  quantityLevel: PantryQuantityLevel;
+  estimatedExpiryAt: number;
+  categoryHint?: string;
+  source: 'photo' | 'shopping' | 'receipt' | 'manual';
+  updatedAt: string;
+}
+
+export interface DailyMealPlan {
+  id: string;
+  date: string;
+  dayLabel: string;
+  recipe: Recipe;
+  estimatedCookCostIdr: number;
+  urgentIngredientsUsed: string[];
+  status: MealPlanStatus;
+  dineOutPlaceId?: string;
+  dineOutPlaceName?: string;
+  dineOutCostIdr?: number;
+}
+
+export interface ShoppingListItem {
+  id: string;
+  name: string;
+  amount: string;
+  estimatedCostIdr: number;
+  isChecked: boolean;
+  isExcluded: boolean;
+  fromMealPlanIds: string[];
+}
+
+export interface DineOutLog {
+  id: string;
+  placeId: string;
+  placeName: string;
+  menuName: string;
+  estimatedCostIdr: number;
+  loggedAt: string;
+}
+
+export interface ReceiptScanDraftItem {
+  id: string;
+  name: string;
+  priceIdr: number;
+  quantityLevel: PantryQuantityLevel;
+  estimatedShelfLifeDays: number;
+}
+
+export interface UserProPreferences {
+  onboardingCompleted: boolean;
+  weeklyBudgetIdr: number;
+  dineOutBudgetIdr: number;
+  defaultServings: number;
+  dietaryRestrictions: string[];
+  cookingTools: string[];
+  maxCookMinutes: number;
+  reminderChannels: {
+    webPush: boolean;
+    email: boolean;
+    telegram: boolean;
+    telegramChatId?: string;
+  };
+  lastActiveDate: string;
+  lastWeeklySyncAt?: string;
+}
+
+export interface UserProUsage {
+  dailyAiDate: string;
+  dailyAiUsed: number;
+  monthlyPhotoMonth: string;
+  monthlyPhotosUsed: number;
+}
+
+export interface UserProState {
+  userId: string;
+  planTier: PlanTier;
+  subscriptionStatus: SubscriptionStatus;
+  activePackage: SubscriptionPackageId | null;
+  trialUsed: boolean;
+  trialEndsAt: number | null;
+  subscriptionEndsAt: number | null;
+  cancelledAt: string | null;
+  preferences: UserProPreferences;
+  usage: UserProUsage;
+  pantry: PantryItem[];
+  mealPlans: DailyMealPlan[];
+  shoppingList: ShoppingListItem[];
+  dineOutLogs: DineOutLog[];
+  updatedAt: string;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  packageId: 'monthly_15k' | 'semester_59k';
+  amountIdr: number;
+  method: 'QRIS_SANDBOX';
+  status: 'pending' | 'paid' | 'failed' | 'cancelled';
+  qrisCode: string;
+  createdAt: string;
+  paidAt: string | null;
+}
+
+export interface ProReminderItem {
+  id: string;
+  type: 'morning_expiry' | 'evening_dinner';
+  title: string;
+  message: string;
+}
+
+export interface ProWeeklyReport {
+  isEstimate: true;
+  weeklyBudgetIdr: number;
+  dineOutBudgetIdr: number;
+  estimatedCookSpendIdr: number;
+  estimatedDineOutSpendIdr: number;
+  estimatedRemainingWeeklyBudgetIdr: number;
+  estimatedRemainingDineOutBudgetIdr: number;
+  cookedCount: number;
+  dinedOutCount: number;
+  skippedCount: number;
+  estimatedSavedFoodValueIdr: number;
+  estimatedTotalSavingsIdr: number;
+}
+
+export interface ProLimitsInfo {
+  dailyAiLimit: number;
+  monthlyPhotoLimit: number;
+  mealPlanVisibleDays: number;
+}
+
+export interface ProOverviewResponse {
+  success: boolean;
+  state: UserProState;
+  limits: ProLimitsInfo;
+  reminders: ProReminderItem[];
+  weeklyReport: ProWeeklyReport;
+  tiredMode: {
+    fastRecipe: Recipe;
+    affordablePlaces: CulinaryPlace[];
+    remainingDineOutBudgetIdr: number;
+  };
+  affordablePlaces: CulinaryPlace[];
+  weeklySyncDue: boolean;
+  transactions: PaymentTransaction[];
 }
 
 

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { ChefHat, Mail, Lock, User as UserIcon, Eye, EyeOff, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { storage } from '../services/storage';
+import { ChefHat, Eye, EyeOff, AlertCircle, CheckCircle2, ArrowLeft } from 'lucide-react';
+import { apiRequest } from '../services/apiClient';
+import { User } from '../types';
+import { AuthShowcasePanel } from '../components/AuthShowcasePanel';
 
 interface RegisterPageProps {
   onRegisterSuccess: (registeredEmail: string) => void;
@@ -17,309 +19,241 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [role, setRole] = useState<'user' | 'mitra'>('user');
   const [agreeTerms, setAgreeTerms] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMessage(null);
     setSuccessMessage(null);
+    setIsSubmitting(true);
 
-    const result = storage.registerUser({
-      name,
-      email,
-      password,
-      confirmPassword,
-      role,
-      agreeTerms
-    });
+    try {
+      if (!name.trim()) {
+        setErrorMessage('Nama lengkap wajib diisi.');
+        return;
+      }
+      if (!email.trim()) {
+        setErrorMessage('Alamat email wajib diisi.');
+        return;
+      }
+      if (!password) {
+        setErrorMessage('Kata sandi wajib diisi.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setErrorMessage('Konfirmasi kata sandi tidak cocok.');
+        return;
+      }
+      if (!agreeTerms) {
+        setErrorMessage('Anda harus menyetujui syarat & ketentuan BEMAS.');
+        return;
+      }
 
-    if (!result.success || !result.user) {
-      setErrorMessage(result.error || 'Pendaftaran gagal, periksa kembali data Anda.');
-      return;
+      const res = await apiRequest<{ success: boolean; user?: User; error?: string }>(
+        '/api/v1/auth/register',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            email,
+            password,
+            role: 'user'
+          })
+        }
+      );
+
+      if (!res.ok || !res.data?.user) {
+        setErrorMessage(res.error || 'Pendaftaran gagal, periksa kembali data Anda.');
+        return;
+      }
+
+      setSuccessMessage('Pendaftaran akun berhasil! Mengarahkan ke halaman login...');
+      onRegisterSuccess(res.data.user.email);
+    } finally {
+      setIsSubmitting(false);
     }
-
-    // Sesuai SRS UC-01 Langkah 6: Menampilkan notifikasi pendaftaran berhasil dan mengarahkan ke halaman login
-    setSuccessMessage('Pendaftaran akun berhasil! Mengarahkan Anda ke halaman login...');
-    onRegisterSuccess(result.user.email);
   };
 
   return (
-    <div className="min-h-screen bg-[#FFF8F6] text-[#1E1715] flex flex-col justify-between antialiased">
-      {/* TOP MINIMAL NAV */}
-      <header className="w-full px-6 lg:px-12 py-4 sm:py-5 flex items-center justify-between border-b border-[#F0E5E1] bg-white sticky top-0 z-30 shadow-2xs">
-        <div
-          onClick={onNavigateToHome}
-          className="flex items-center gap-3 cursor-pointer"
-        >
-          <div className="w-10 h-10 rounded-2xl bg-[#FF5722] flex items-center justify-center text-white shadow-md shadow-orange-500/20 shrink-0">
-            <ChefHat className="w-5 h-5" />
+    <div className="min-h-screen bg-[#FAF6F0] text-[#1B1411] flex items-center justify-center p-4 sm:p-8 antialiased">
+      <div className="w-full max-w-5xl bg-white rounded-[2rem] shadow-xl border border-[#E8DDD2] overflow-hidden grid grid-cols-1 lg:grid-cols-2">
+        {/* LEFT COLUMN: EDITORIAL REGISTER FORM */}
+        <div className="p-7 sm:p-11 flex flex-col justify-between bg-white">
+          {/* Top Brand + Back Link */}
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={onNavigateToHome}
+              className="flex items-center gap-2.5 text-left cursor-pointer group"
+            >
+              <span className="w-9 h-9 rounded-xl bg-[#1B1411] group-hover:bg-[#D64018] flex items-center justify-center text-white shadow-xs transition-colors">
+                <ChefHat className="w-4 h-4" />
+              </span>
+              <span className="font-display text-xl font-extrabold tracking-tight text-[#1B1411]">
+                BE<span className="text-[#D64018]">MAS</span>
+              </span>
+            </button>
+
+            {onNavigateToHome && (
+              <button
+                type="button"
+                onClick={onNavigateToHome}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#6B5E57] hover:text-[#D9461E] transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Beranda</span>
+              </button>
+            )}
           </div>
-          <div>
-            <h1 className="text-xl font-extrabold tracking-tight text-[#FF5722] leading-none">BEMAS</h1>
-            <p className="text-[11px] text-[#786C68] font-medium mt-0.5">Beli atau Masak</p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-3 text-xs">
-          <span className="text-[#786C68] hidden sm:inline">Sudah punya akun dapur?</span>
-          <button
-            type="button"
-            onClick={onNavigateToLogin}
-            className="px-4 py-2 bg-[#FFF8F6] border border-[#F0E5E1] text-[#FF5722] font-bold rounded-xl hover:bg-[#FFEBE6] transition-colors shadow-2xs"
-          >
-            Masuk ke Akun →
-          </button>
-        </div>
-      </header>
-
-      {/* MAIN REGISTER AREA */}
-      <main className="max-w-6xl mx-auto w-full px-4 sm:px-8 py-8 lg:py-10 flex items-center justify-center flex-1">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch w-full">
-
-          {/* LEFT COLUMN: REGISTER FORM (7 COLS) */}
-          <div className="col-span-12 lg:col-span-7 bg-white rounded-3xl p-6 sm:p-9 border border-[#F0E5E1] shadow-sm flex flex-col justify-between">
-            <div>
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FFEBE6] text-[#FF5722] text-xs font-bold mb-3">
-                <span>✨ Registrasi Akun Baru (FR-01 / UC-01)</span>
-              </div>
-
-              <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#1E1715] mb-2">
-                Daftar Akun Dapur BEMAS
-              </h2>
-              <p className="text-xs text-[#786C68] leading-relaxed mb-6">
-                Bebaskan diri dari kebingungan harian. Racik bahan kulkas jadi resep lezat atau temukan kuliner autentik Balikpapan dalam hitungan detik.
+          {/* Center Form */}
+          <div className="my-6 max-w-sm w-full mx-auto space-y-5">
+            <div className="text-center space-y-1">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#1C1613] tracking-tight">
+                Buat Akun
+              </h1>
+              <p className="text-xs text-[#6B5E57]">
+                Daftar untuk simpan resep favorit, warung pilihan, dan riwayat laporanmu
               </p>
-
-              {errorMessage && (
-                <div
-                  role="alert"
-                  className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2.5"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
-                  <span>{errorMessage}</span>
-                </div>
-              )}
-
-              {successMessage && (
-                <div
-                  role="status"
-                  className="mb-4 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2.5"
-                >
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
-                  <span>{successMessage}</span>
-                </div>
-              )}
-
-              <form onSubmit={handleSubmit} noValidate className="space-y-4">
-                <div>
-                  <label htmlFor="register-name" className="block text-xs font-bold text-[#1E1715] mb-1.5">
-                    Nama Lengkap <span className="text-[#FF5722]">*</span>
-                  </label>
-                  <div className="relative flex items-center">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#786C68] pointer-events-none">
-                      <UserIcon className="w-4 h-4" />
-                    </span>
-                    <input
-                      id="register-name"
-                      type="text"
-                      value={name}
-                      onChange={e => setName(e.target.value)}
-                      placeholder="Contoh: Giva Asilah"
-                      className="w-full bg-[#FFF8F6] border border-[#F0E5E1] rounded-2xl pl-10 pr-4 py-3 text-xs text-[#1E1715] placeholder-[#786C68] focus:outline-hidden focus:border-[#FF5722] focus:bg-white font-medium transition-all"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label htmlFor="register-email" className="block text-xs font-bold text-[#1E1715] mb-1.5">
-                    Alamat Email Aktif <span className="text-[#FF5722]">*</span>
-                  </label>
-                  <div className="relative flex items-center">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#786C68] pointer-events-none">
-                      <Mail className="w-4 h-4" />
-                    </span>
-                    <input
-                      id="register-email"
-                      type="email"
-                      value={email}
-                      onChange={e => setEmail(e.target.value)}
-                      placeholder="nama@email.com"
-                      className="w-full bg-[#FFF8F6] border border-[#F0E5E1] rounded-2xl pl-10 pr-4 py-3 text-xs text-[#1E1715] placeholder-[#786C68] focus:outline-hidden focus:border-[#FF5722] focus:bg-white font-medium transition-all"
-                    />
-                  </div>
-                </div>
-
-                {/* Role Selector (SDD Bab IV 4.2.1: Memilih peran akun User atau Mitra) */}
-                <div>
-                  <label className="block text-xs font-bold text-[#1E1715] mb-1.5">
-                    Pilih Peran Akun (SDD 4.2) <span className="text-[#FF5722]">*</span>
-                  </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      aria-label="Pilih Peran Pengguna Umum"
-                      onClick={() => setRole('user')}
-                      className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
-                        role === 'user'
-                          ? 'bg-[#FFEBE6] border-[#FF5722] text-[#1E1715] ring-2 ring-[#FF5722]/30 shadow-2xs'
-                          : 'bg-[#FFF8F6] border-[#F0E5E1] text-[#786C68] hover:border-[#FF5722]/40'
-                      }`}
-                    >
-                      <div className="font-bold text-xs flex items-center gap-1.5 text-[#1E1715]">
-                        <span>👤</span>
-                        <span>Pengguna Umum (User)</span>
-                      </div>
-                      <p className="text-[10px] text-[#786C68] mt-0.5">Cari resep masakan &amp; simpan kuliner favorit</p>
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label="Pilih Peran Pemilik Usaha Mitra"
-                      onClick={() => setRole('mitra')}
-                      className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
-                        role === 'mitra'
-                          ? 'bg-[#FFEBE6] border-[#FF5722] text-[#1E1715] ring-2 ring-[#FF5722]/30 shadow-2xs'
-                          : 'bg-[#FFF8F6] border-[#F0E5E1] text-[#786C68] hover:border-[#FF5722]/40'
-                      }`}
-                    >
-                      <div className="font-bold text-xs flex items-center gap-1.5 text-[#1E1715]">
-                        <span>🏪</span>
-                        <span>Pemilik Usaha (Mitra)</span>
-                      </div>
-                      <p className="text-[10px] text-[#786C68] mt-0.5">Kelola profil tempat kuliner &amp; menu makanan</p>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Password Grid (2 Cols) */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label htmlFor="register-password" className="block text-xs font-bold text-[#1E1715] mb-1.5">
-                      Kata Sandi Baru <span className="text-[#FF5722]">*</span>
-                    </label>
-                    <div className="relative flex items-center">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[#786C68] pointer-events-none">
-                        <Lock className="w-4 h-4" />
-                      </span>
-                      <input
-                        id="register-password"
-                        type={showPassword ? 'text' : 'password'}
-                        value={password}
-                        onChange={e => setPassword(e.target.value)}
-                        placeholder="Minimal 8 karakter"
-                        className="w-full bg-[#FFF8F6] border border-[#F0E5E1] rounded-2xl pl-9 pr-9 py-3 text-xs text-[#1E1715] placeholder-[#786C68] focus:outline-hidden focus:border-[#FF5722] focus:bg-white font-medium transition-all"
-                      />
-                      <button
-                        type="button"
-                        aria-label="Tampilkan Kata Sandi"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#786C68] hover:text-[#1E1715]"
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="register-confirm-password" className="block text-xs font-bold text-[#1E1715] mb-1.5">
-                      Konfirmasi Kata Sandi <span className="text-[#FF5722]">*</span>
-                    </label>
-                    <div className="relative flex items-center">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[#786C68] pointer-events-none">
-                        <Lock className="w-4 h-4" />
-                      </span>
-                      <input
-                        id="register-confirm-password"
-                        type={showPassword ? 'text' : 'password'}
-                        value={confirmPassword}
-                        onChange={e => setConfirmPassword(e.target.value)}
-                        placeholder="Ulangi kata sandi"
-                        className="w-full bg-[#FFF8F6] border border-[#F0E5E1] rounded-2xl pl-9 pr-4 py-3 text-xs text-[#1E1715] placeholder-[#786C68] focus:outline-hidden focus:border-[#FF5722] focus:bg-white font-medium transition-all"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 pt-1">
-                  <input
-                    id="register-terms"
-                    type="checkbox"
-                    checked={agreeTerms}
-                    onChange={e => setAgreeTerms(e.target.checked)}
-                    className="w-4 h-4 rounded text-[#FF5722] accent-[#FF5722] cursor-pointer"
-                  />
-                  <label htmlFor="register-terms" className="text-xs text-[#1E1715] cursor-pointer">
-                    Saya menyetujui Ketentuan Layanan &amp; Kebijakan Privasi BEMAS
-                  </label>
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full py-3.5 bg-[#FF5722] hover:bg-[#E64A19] text-white rounded-2xl text-xs font-bold shadow-sm transition-colors flex items-center justify-center gap-2"
-                >
-                  <span>Daftar Akun Dapur BEMAS</span>
-                  <span>➔</span>
-                </button>
-              </form>
             </div>
 
-            <div className="pt-6 text-center text-xs text-[#786C68]">
-              <span>Sudah memiliki akun? </span>
+            {errorMessage && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                <span>{errorMessage}</span>
+              </div>
+            )}
+
+            {successMessage && (
+              <div
+                role="status"
+                className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                <span>{successMessage}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
+              <div>
+                <label htmlFor="register-name" className="block text-[11px] font-bold text-[#6B5E57] mb-1">
+                  Nama Lengkap
+                </label>
+                <input
+                  id="register-name"
+                  type="text"
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                  placeholder="Contoh: Giva Asilah"
+                  className="w-full bg-white border-b-2 border-[#EAE0D5] focus:border-[#D9461E] px-1 py-2 text-sm text-[#1C1613] placeholder-[#6B5E57]/50 focus:outline-hidden font-medium transition-colors"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="register-email" className="block text-[11px] font-bold text-[#6B5E57] mb-1">
+                  Email
+                </label>
+                <input
+                  id="register-email"
+                  type="email"
+                  value={email}
+                  onChange={e => setEmail(e.target.value)}
+                  placeholder="nama@email.com"
+                  className="w-full bg-white border-b-2 border-[#EAE0D5] focus:border-[#D9461E] px-1 py-2 text-sm text-[#1C1613] placeholder-[#6B5E57]/50 focus:outline-hidden font-medium transition-colors"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="register-password" className="block text-[11px] font-bold text-[#6B5E57] mb-1">
+                    Kata Sandi
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="register-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder="Min. 8 karakter"
+                      className="w-full bg-white border-b-2 border-[#EAE0D5] focus:border-[#D9461E] pl-1 pr-7 py-2 text-sm text-[#1C1613] placeholder-[#6B5E57]/50 focus:outline-hidden font-medium transition-colors"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showPassword ? 'Sembunyikan Kata Sandi' : 'Tampilkan Kata Sandi'}
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 text-[#6B5E57] hover:text-[#1C1613] cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="register-confirm-password" className="block text-[11px] font-bold text-[#6B5E57] mb-1">
+                    Ulangi Sandi
+                  </label>
+                  <input
+                    id="register-confirm-password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={e => setConfirmPassword(e.target.value)}
+                    placeholder="Ulangi kata sandi"
+                    className="w-full bg-white border-b-2 border-[#EAE0D5] focus:border-[#D9461E] px-1 py-2 text-sm text-[#1C1613] placeholder-[#6B5E57]/50 focus:outline-hidden font-medium transition-colors"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 pt-1 cursor-pointer">
+                <input
+                  id="register-terms"
+                  type="checkbox"
+                  checked={agreeTerms}
+                  onChange={e => setAgreeTerms(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded accent-[#D9461E] cursor-pointer"
+                />
+                <span className="text-[11px] text-[#6B5E57] font-medium">
+                  Saya menyetujui Ketentuan Layanan &amp; Privasi BEMAS
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                aria-label="Daftar Akun Dapur BEMAS"
+                className="w-full py-3 bg-[#1C1613] hover:bg-[#D9461E] text-white rounded-xl text-xs font-bold shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                {isSubmitting ? 'Mendaftarkan...' : 'Daftar'}
+              </button>
+            </form>
+
+            <p className="text-center text-xs text-[#6B5E57]">
+              Sudah punya akun?{' '}
               <button
                 type="button"
                 onClick={onNavigateToLogin}
-                className="font-bold text-[#FF5722] hover:underline"
+                className="font-bold text-[#1C1613] hover:text-[#D9461E] hover:underline cursor-pointer"
               >
-                Masuk ke sini ›
+                Masuk di sini
               </button>
-            </div>
+            </p>
           </div>
 
-          {/* RIGHT COLUMN: BENEFITS & SHOWCASE (5 COLS) */}
-          <div className="col-span-12 lg:col-span-5 bg-linear-to-br from-[#FFF1ED] via-[#FFF8F6] to-[#FFEBE6] rounded-3xl p-6 sm:p-8 border border-[#FFD8CF] shadow-sm flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="p-4 rounded-2xl bg-white border border-[#F0E5E1] shadow-2xs space-y-2">
-                <span className="text-xl">🍳</span>
-                <h4 className="font-extrabold text-sm text-[#1E1715]">Rekomendasi Resep AI (FR-03)</h4>
-                <p className="text-xs text-[#786C68] leading-relaxed">
-                  Masukkan daftar bahan makanan yang tersedia di dapur, dan sistem menyusun rekomendasi resep beserta takaran dan langkah pembuatannya.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white border border-[#F0E5E1] shadow-2xs space-y-2">
-                <span className="text-xl">📍</span>
-                <h4 className="font-extrabold text-sm text-[#1E1715]">Pemetaan Kuliner GIS (FR-04)</h4>
-                <p className="text-xs text-[#786C68] leading-relaxed">
-                  Jelajahi titik lokasi tempat usaha kuliner terdekat di Balikpapan berbasis peta interaktif Leaflet.js dan OpenStreetMap.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white border border-[#F0E5E1] shadow-2xs space-y-2">
-                <span className="text-xl">🔒</span>
-                <h4 className="font-extrabold text-sm text-[#1E1715]">Keamanan Kredensial (NFR-03)</h4>
-                <p className="text-xs text-[#786C68] leading-relaxed">
-                  Kata sandi Anda diamankan menggunakan algoritma hashing satu arah sebelum disimpan ke basis data sistem.
-                </p>
-              </div>
-            </div>
-
-            <div className="pt-4 text-center text-[11px] text-[#786C68]">
-              BEMAS © 2026 • Institut Teknologi Kalimantan (ITK)
-            </div>
-          </div>
-
+          <p className="text-center text-[11px] text-[#6B5E57]/80">
+            © 2026 BEMAS • Beli atau Masak
+          </p>
         </div>
-      </main>
 
-      {/* MINIMAL FOOTER */}
-      <footer className="w-full px-6 lg:px-12 py-4 border-t border-[#F0E5E1] bg-white text-xs text-[#786C68] flex flex-col sm:flex-row items-center justify-between gap-2">
-        <span>© 2026 BEMAS (Beli atau Masak). Hak cipta dilindungi.</span>
-        <span>SRS &amp; SDD Spec-Driven Prototype</span>
-      </footer>
+        {/* RIGHT COLUMN: GEOMETRIC WARM BEMAS SHOWCASE */}
+        <AuthShowcasePanel />
+      </div>
     </div>
   );
 };

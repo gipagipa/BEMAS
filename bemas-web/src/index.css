@@ -1,31 +1,155 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
 
+:root {
+  --bemas-canvas: #FAF6F0;
+  --bemas-surface: #FFFFFF;
+  --bemas-ink: #1B1411;
+  --bemas-muted: #63564F;
+  --bemas-border: #E8DDD2;
+  --bemas-masak: #1B5E43;
+  --bemas-masak-soft: #EAF4EE;
+  --bemas-beli: #D64018;
+  --bemas-beli-soft: #FDF0EB;
+}
+
 @layer base {
   body {
-    background-color: #FFF8F6;
+    background-color: var(--bemas-canvas);
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-    color: #1E1715;
+    color: var(--bemas-ink);
     margin: 0;
     padding: 0;
     -webkit-font-smoothing: antialiased;
   }
 }
 
+.font-display {
+  font-family: 'Fraunces', Georgia, serif;
+}
+
+/* Editorial card surface with subtle depth */
+.bemas-card {
+  background-color: var(--bemas-surface);
+  border: 1px solid var(--bemas-border);
+  box-shadow: 0 1px 2px rgba(27, 20, 17, 0.04), 0 8px 24px -12px rgba(27, 20, 17, 0.06);
+}
+
+.bemas-card-hover {
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.28s cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 0.28s ease;
+}
+
+.bemas-card-hover:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 10px rgba(27, 20, 17, 0.05), 0 18px 36px -14px rgba(27, 20, 17, 0.12);
+}
+
+/* Subtle dot-grid texture for editorial sections */
+.bemas-editorial-grid {
+  background-image: radial-gradient(rgba(27, 20, 17, 0.055) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@keyframes bemas-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bemas-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.94) translateY(6px);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.02) translateY(-1px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes bemas-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  20%, 60% {
+    transform: translateX(-5px);
+  }
+  40%, 80% {
+    transform: translateX(5px);
+  }
+}
+
+.animate-bemas-up {
+  animation: bemas-fade-up 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-bemas-pop {
+  animation: bemas-pop 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-bemas-shake {
+  animation: bemas-shake 0.38s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+.animate-bounce-subtle {
+  animation: bemas-pop 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-shake {
+  animation: bemas-shake 0.38s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Subtle warm scrollbar */
+.bemas-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #D7C8BA transparent;
+}
+
+.bemas-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.bemas-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.bemas-scroll::-webkit-scrollbar-thumb {
+  background-color: #D7C8BA;
+  border-radius: 9999px;
+}
+
+.bemas-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: #BFA995;
+}
+
 /* Scrollbar hidden utility */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
-/* Custom leaflet map styles matching Figma aesthetics */
+/* Custom leaflet map styles matching warm editorial aesthetics */
 .leaflet-container {
   width: 100%;
   height: 100%;
-  border-radius: 1.5rem;
+  border-radius: 1.25rem;
   z-index: 10;
+  background-color: #FAF6F0;
   font-family: 'Plus Jakarta Sans', sans-serif;
 }

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { FloatingChatbot } from '../components/FloatingChatbot';
 import { getLocalAgentResponse, sendAgentMessage } from '../services/agentChat';
+import { storage } from '../services/storage';
 
 describe('Floating Action Button (FAB) & Dedicated Chat Window Tests', () => {
   beforeEach(() => {
@@ -96,11 +97,11 @@ describe('Floating Action Button (FAB) & Dedicated Chat Window Tests', () => {
       });
       fireEvent.click(suggestionBtn);
 
-      // Pesan user muncul di bubble obrolan
+      // Pesan user muncul di bubble obrolan (tombol saran + bubble user = >= 2)
       await waitFor(() => {
         expect(
           screen.getAllByText(/Ide resep dari bahan telur & tahu/i).length
-        ).toBeGreaterThanOrEqual(1);
+        ).toBeGreaterThanOrEqual(2);
       });
 
       // Balasan dari agen muncul
@@ -200,6 +201,108 @@ describe('Floating Action Button (FAB) & Dedicated Chat Window Tests', () => {
     it('mengembalikan pesan penolakan yang sopan jika prompt kosong', async () => {
       const response = await sendAgentMessage('   ');
       expect(response).toContain('Silakan ketik pertanyaan');
+    });
+
+    it('menolak benda non-pangan secara sopan pada mode lokal (Culinary Guardrail)', () => {
+      const response = getLocalAgentResponse('resep mio karbu goreng');
+      expect(response).toContain('bukan merupakan bahan makanan');
+
+      const response2 = getLocalAgentResponse('cara masak gerinda');
+      expect(response2).toContain('bukan merupakan bahan makanan');
+
+      const response3 = getLocalAgentResponse('Bagaimana cara memasak motor?');
+      expect(response3).toContain('bukan merupakan bahan makanan');
+
+      const response4 = getLocalAgentResponse('cara masak kulkas goreng');
+      expect(response4).toContain('bukan merupakan bahan makanan');
+
+      const response5 = getLocalAgentResponse('resep goreng plastik');
+      expect(response5).toContain('bukan merupakan bahan makanan');
+    });
+
+    it('mengizinkan pertanyaan kuliner sah yang menyebut konteks kulkas, rumah, zat besi, kertas tisu, atau wadah plastik', () => {
+      const kulkasResp = getLocalAgentResponse('Resep dari bahan di kulkas saya');
+      expect(kulkasResp).not.toContain('bukan merupakan bahan makanan');
+
+      const rumahResp = getLocalAgentResponse('Lebih hemat masak di rumah atau beli?');
+      expect(rumahResp).not.toContain('bukan merupakan bahan makanan');
+      expect(rumahResp).toContain('Analisis Dilema BEMAS');
+
+      const simpanResp = getLocalAgentResponse('Cara simpan sayur pakai kertas tisu dan wadah plastik');
+      expect(simpanResp).not.toContain('bukan merupakan bahan makanan');
+      expect(simpanResp).toContain('Tips Dapur Praktis');
+
+      const besiResp = getLocalAgentResponse('Makanan tinggi zat besi');
+      expect(besiResp).not.toContain('bukan merupakan bahan makanan');
+    });
+
+    it('Paket 2 Regresi: saran 15 menit menghasilkan resep cepat nyata & sapaan tidak membajak pertanyaan resep makan malam', () => {
+      const fastResp = getLocalAgentResponse('⏱️ Resep praktis bawah 15 menit');
+      expect(fastResp).toContain('Rekomendasi Resep Praktis');
+      expect(fastResp).toContain('Tumis Tahu Telur Gurih Manis');
+      expect(fastResp).toContain('15 Menit');
+
+      const dinnerResp = getLocalAgentResponse('Resep makan malam telur tahu');
+      expect(dinnerResp).toContain('Tumis Tahu Telur');
+      expect(dinnerResp).not.toContain('Apa yang ingin Anda masak atau ketahui hari ini?');
+    });
+
+    it('Paket 2 Regresi: mengirim riwayat percakapan saat mode online & mereset chat saat user logout', async () => {
+      storage.setGeminiApiKey('AIzaSyDummyChatKey');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: 'Tentu, ini variasi lanjutannya dengan kecap manis!' }]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      const reply = await sendAgentMessage('Tambahkan kecap ya', [
+        { id: 'msg-welcome-0', sender: 'agent', text: 'Halo', timestamp: '10:00' },
+        { id: 'u-1', sender: 'user', text: 'Resep telur dadar', timestamp: '10:01' },
+        { id: 'a-1', sender: 'agent', text: 'Kocok 2 butir telur.', timestamp: '10:01' }
+      ]);
+
+      expect(reply).toContain('kecap manis');
+      const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
+      expect(body.contents).toHaveLength(3);
+      expect(body.contents[0].parts[0].text).toBe('Resep telur dadar');
+      expect(body.contents[1].role).toBe('model');
+      expect(body.contents[2].parts[0].text).toBe('Tambahkan kecap ya');
+
+      // Uji reset pesan saat user berubah (logout)
+      localStorage.removeItem('bemas_gemini_api_key');
+      const { rerender } = render(
+        <FloatingChatbot
+          defaultOpen={true}
+          currentUser={{
+            id: 'u-1',
+            name: 'Giva Asilah',
+            email: 'giva@bemas.com',
+            role: 'user',
+            createdAt: '2026-10-31'
+          }}
+        />
+      );
+      expect(screen.getByText(/Halo Giva Asilah!/i)).toBeInTheDocument();
+
+      const input = screen.getByPlaceholderText(/Tanyakan resep, bahan, gizi, atau tips koki/i);
+      fireEvent.change(input, { target: { value: 'beli atau masak' } });
+      fireEvent.submit(input.closest('form')!);
+      await waitFor(() => {
+        expect(screen.getByText('beli atau masak')).toBeInTheDocument();
+      });
+
+      // Logout -> currentUser menjadi null -> riwayat lama dan nama user hilang
+      rerender(<FloatingChatbot defaultOpen={true} currentUser={null} />);
+      expect(screen.queryByText('beli atau masak')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Halo Giva Asilah!/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Halo Sobat Dapur!/i)).toBeInTheDocument();
     });
   });
 });

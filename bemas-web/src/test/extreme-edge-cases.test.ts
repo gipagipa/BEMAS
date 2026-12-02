@@ -1,4 +1,7 @@
+import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { Header } from '../components/Header';
 import {
   storage,
   escapeHtml,
@@ -55,6 +58,10 @@ describe('SDD & TDD Suite 6: Extreme Edge Cases & Bug Hunting Hardening', () => 
       // Zero-width space injection
       const zeroWidth = 'Tempe\u200B\uFEFF Goreng';
       expect(sanitizeText(zeroWidth)).toBe('Tempe Goreng');
+
+      // Nested URI scheme & newline whitespace preservation
+      expect(sanitizeText('javajavascript:script:alert(1)')).toBe('alert(1)');
+      expect(sanitizeText('telur\ntahu\tgaram')).toBe('telur tahu garam');
     });
 
     it('sanitizeImageUrl harus menolak skema non-http(s) seperti javascript: atau data: URI', () => {
@@ -146,6 +153,12 @@ describe('SDD & TDD Suite 6: Extreme Edge Cases & Bug Hunting Hardening', () => 
       // Non-numeric string harus ditolak tanpa NaN
       expect(isValidCoordinate('invalid', '116.8635')).toBe(false);
       expect(calculateDistance('invalid', '116.8635', '-1.1520', '116.8635')).toBe(0);
+
+      // Empty string, whitespace, boolean, array, dan object harus ditolak
+      expect(isValidCoordinate('', '116.8635')).toBe(false);
+      expect(isValidCoordinate('   ', '116.8635')).toBe(false);
+      expect(isValidCoordinate(false, true)).toBe(false);
+      expect(isValidCoordinate([], {})).toBe(false);
     });
   });
 
@@ -184,13 +197,52 @@ describe('SDD & TDD Suite 6: Extreme Edge Cases & Bug Hunting Hardening', () => 
   });
 
   describe('7. Emoji Multi-byte Character Handling', () => {
+    it('menolak penghapusan favorit jika sesi tidak aktif atau userId tidak cocok dan kebal localStorage korup [null]', () => {
+      const recipe = CURATED_RECIPES[0];
+      const place = INITIAL_PLACES[0];
+      storage.toggleFavoriteRecipe(mockUser.id, recipe);
+      storage.toggleFavoritePlace(mockUser.id, place);
+
+      // Saat userId berbeda dengan user aktif, penghapusan harus ditolak
+      expect(storage.removeFavoriteRecipe('usr-lain', recipe.id)).toBe(false);
+      expect(storage.removeFavoritePlace('usr-lain', place.id)).toBe(false);
+
+      // Saat logged out, penghapusan juga harus ditolak
+      storage.logoutUser();
+      expect(storage.removeFavoriteRecipe(mockUser.id, recipe.id)).toBe(false);
+      expect(storage.removeFavoritePlace(mockUser.id, place.id)).toBe(false);
+
+      // Korup array [null] di localStorage tidak boleh melempar TypeError
+      localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify([null, { id: 'bad' }]));
+      localStorage.setItem(STORAGE_KEYS.PLACES, JSON.stringify([null]));
+      localStorage.setItem(STORAGE_KEYS.FAVORITE_RECIPES, JSON.stringify([null]));
+
+      expect(() => storage.getStoredUsers()).not.toThrow();
+      expect(storage.getStoredUsers().length).toBeGreaterThan(0);
+      expect(() => storage.getPlaces()).not.toThrow();
+      expect(storage.getPlaces()).toEqual(INITIAL_PLACES);
+      expect(() => storage.getFavoriteRecipes(mockUser.id)).not.toThrow();
+      expect(storage.getFavoriteRecipes(mockUser.id)).toEqual([]);
+    });
+
     it('dapat mengekstrak karakter awal avatar yang diawali emoji tanpa surrogate pair truncation', () => {
-      const emojiName = '👨‍🍳 Budi Santoso';
-      const initial = Array.from(emojiName)[0];
-      // Array.from mengekstrak full unicode character '👨' tanpa merusak surrogate pair (bukan \uD83D)
-      expect(initial).toBe('👨');
-      expect(emojiName.charAt(0)).not.toBe('👨'); // charAt menghasilkan pecahan surrogate pair
-      expect(initial.length).toBe(2); // 2 UTF-16 code units, tetapi 1 full code point
+      const emojiUser: User = {
+        ...mockUser,
+        name: '👨‍🍳 Budi Santoso'
+      };
+      render(
+        React.createElement(Header, {
+          currentUser: emojiUser,
+          onOpenApiKeyModal: vi.fn(),
+          onNavigateToLogin: vi.fn(),
+          onNavigateToRegister: vi.fn(),
+          onLogout: vi.fn(),
+          searchQuery: '',
+          setSearchQuery: vi.fn()
+        })
+      );
+      expect(screen.getByText('👨')).toBeInTheDocument();
+      expect(screen.getByText('👨‍🍳 Budi Santoso')).toBeInTheDocument();
     });
   });
 });

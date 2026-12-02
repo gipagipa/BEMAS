@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   storage,
   hashPassword,
@@ -15,6 +15,10 @@ import {
 describe('SDD & TDD Suite 1: Manajemen Akun & Keamanan (FR-01 / UC-01 & FR-02 / UC-02)', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
     vi.useRealTimers();
   });
 
@@ -249,6 +253,26 @@ describe('SDD & TDD Suite 1: Manajemen Akun & Keamanan (FR-01 / UC-01 & FR-02 / 
       storage.setCurrentUser(DEFAULT_USERS[0], tamperedToken);
 
       expect(storage.getCurrentUser()).toBeNull();
+    });
+
+    it('Paket 1 Keamanan JWT: tidak membocorkan secret pada segmen signature dan menolak eskalasi role di localStorage', () => {
+      const normalUser = DEFAULT_USERS[0];
+      const token = generateJwtToken(normalUser, 60000);
+      const sigSegment = token.split('.')[2] || '';
+      const padded = sigSegment.replace(/-/g, '+').replace(/_/g, '/');
+      const decodedSig = atob(padded.padEnd(padded.length + ((4 - (padded.length % 4)) % 4), '='));
+      expect(decodedSig).not.toContain('jwt_secret_bemas');
+
+      storage.setCurrentUser(normalUser, token);
+      expect(storage.getCurrentUser()?.role).toBe('user');
+
+      // Simulasi manipulasi role menjadi admin di localStorage tanpa mengubah token
+      localStorage.setItem(
+        'bemas_current_user',
+        JSON.stringify({ ...normalUser, role: 'admin' })
+      );
+      expect(storage.getCurrentUser()).toBeNull();
+      expect(localStorage.getItem('bemas_auth_token')).toBeNull();
     });
   });
 });

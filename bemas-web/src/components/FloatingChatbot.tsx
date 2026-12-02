@@ -35,6 +35,12 @@ export function FloatingChatbot({
   const [isThinking, setIsThinking] = useState(false);
   const [hasUnreadIndicator, setHasUnreadIndicator] = useState(false);
 
+  const chatSessionRef = useRef(0);
+  const isThinkingRef = useRef(false);
+  const msgSeqRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+
   // Initial welcome message
   const createInitialMessage = (): ChatMessage => ({
     id: 'msg-welcome-0',
@@ -44,9 +50,36 @@ export function FloatingChatbot({
     suggestions: INITIAL_CHAT_SUGGESTIONS
   });
 
-  const [messages, setMessages] = useState<ChatMessage[]>([createInitialMessage()]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [createInitialMessage()]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const prevUserIdRef = useRef<string | undefined>(currentUser?.id);
+  const prevIsOpenRef = useRef<boolean>(isOpen);
+
+  // Tutup panel chat dengan tombol Escape
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen]);
+
+  // Reset conversation cleanly whenever the authenticated user changes (login/logout/switch)
+  useEffect(() => {
+    if (prevUserIdRef.current !== currentUser?.id) {
+      prevUserIdRef.current = currentUser?.id;
+      chatSessionRef.current += 1;
+      isThinkingRef.current = false;
+      setMessages([createInitialMessage()]);
+      setInputMessage('');
+      setIsThinking(false);
+      setHasUnreadIndicator(false);
+    }
+  }, [currentUser?.id]);
 
   // Auto-scroll to bottom of conversation
   const scrollToBottom = () => {
@@ -59,116 +92,250 @@ export function FloatingChatbot({
     if (isOpen) {
       scrollToBottom();
       setHasUnreadIndicator(false);
-      // Auto-focus input on open
-      setTimeout(() => {
-        inputRef.current?.focus();
-      }, 150);
     }
   }, [isOpen, messages, isThinking]);
 
+  // Auto-focus input only when transitioning closed -> open on desktop
+  useEffect(() => {
+    const wasOpen = prevIsOpenRef.current;
+    prevIsOpenRef.current = isOpen;
+
+    if (!wasOpen && isOpen && typeof window !== 'undefined' && window.innerWidth >= 768) {
+      const focusTimer = window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 150);
+      return () => window.clearTimeout(focusTimer);
+    }
+  }, [isOpen]);
+
   // Handle sending a message
   const handleSendMessage = async (textToSend?: string) => {
-    const text = (textToSend || inputMessage).trim();
-    if (!text || isThinking) return;
+    const text = (textToSend ?? inputMessage).trim();
+    if (!text || isThinkingRef.current || isThinking) return;
 
+    isThinkingRef.current = true;
+    const activeSession = chatSessionRef.current;
     const userMsg: ChatMessage = {
-      id: `msg-user-${Date.now()}`,
+      id: `msg-user-${Date.now()}-${++msgSeqRef.current}`,
       sender: 'user',
       text,
       timestamp: formatChatTime()
     };
 
+    const historySnapshot = messages;
     setMessages(prev => [...prev, userMsg]);
     setInputMessage('');
     setIsThinking(true);
 
     try {
-      const replyText = await sendAgentMessage(text, messages);
+      const replyText = await sendAgentMessage(text, historySnapshot);
+      if (chatSessionRef.current !== activeSession) return;
+
       const agentMsg: ChatMessage = {
-        id: `msg-agent-${Date.now()}`,
+        id: `msg-agent-${Date.now()}-${++msgSeqRef.current}`,
         sender: 'agent',
         text: replyText,
         timestamp: formatChatTime()
       };
       setMessages(prev => [...prev, agentMsg]);
-      if (!isOpen) {
+      if (!isOpenRef.current) {
         setHasUnreadIndicator(true);
       }
     } catch {
+      if (chatSessionRef.current !== activeSession) return;
+
       const errorMsg: ChatMessage = {
-        id: `msg-agent-err-${Date.now()}`,
+        id: `msg-agent-err-${Date.now()}-${++msgSeqRef.current}`,
         sender: 'agent',
         text: 'Maaf, terjadi kendala saat memproses jawaban. Silakan coba kembali sesaat lagi.',
         timestamp: formatChatTime()
       };
       setMessages(prev => [...prev, errorMsg]);
+      if (!isOpenRef.current) {
+        setHasUnreadIndicator(true);
+      }
     } finally {
-      setIsThinking(false);
+      if (chatSessionRef.current === activeSession) {
+        isThinkingRef.current = false;
+        setIsThinking(false);
+      }
     }
   };
 
   // Reset conversation
   const handleResetChat = () => {
+    chatSessionRef.current += 1;
+    isThinkingRef.current = false;
     setMessages([createInitialMessage()]);
     setInputMessage('');
     setIsThinking(false);
+    setHasUnreadIndicator(false);
   };
 
-  // Render markdown-like simple formatting (bold, newlines, bullet points)
-  const renderMessageContent = (content: string) => {
-    const lines = content.split('\n');
-    return lines.map((line, idx) => {
-      // Bold handling
-      const parts = line.split(/(\*\*.*?\*\*)/g);
-      const formattedLine = parts.map((part, pIdx) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return (
-            <strong key={pIdx} className="font-bold text-[#1E1715]">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        return part;
-      });
+  // Render inline markdown (**bold** and *italic*) cleanly per bubble theme
+  const renderInlineMarkdown = (text: string, isAgent: boolean): React.ReactNode[] => {
+    const tokenRegex = /(\*\*(?:[^*]|\*(?!\*))+?\*\*|\*(?!\s)(?:[^*\n])+?(?<!\s)\*)/g;
+    const parts = text.split(tokenRegex);
 
-      return (
-        <React.Fragment key={idx}>
-          {line.trim().startsWith('•') || line.trim().startsWith('1.') || line.trim().startsWith('2.') || line.trim().startsWith('3.') ? (
-            <span className="block pl-1 my-0.5">{formattedLine}</span>
-          ) : (
-            <span>{formattedLine}</span>
-          )}
-          {idx < lines.length - 1 && <br />}
-        </React.Fragment>
+    return parts.map((part, pIdx) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        return (
+          <strong
+            key={pIdx}
+            className={isAgent ? 'font-bold text-[#1C1613]' : 'font-bold text-white'}
+          >
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+        return (
+          <em
+            key={pIdx}
+            className={isAgent ? 'italic text-[#4A3F3A]' : 'italic text-white/95'}
+          >
+            {part.slice(1, -1)}
+          </em>
+        );
+      }
+      return part;
+    });
+  };
+
+  // Render rich markdown blocks (headings, rules, bullets, numbered lists, paragraphs)
+  const renderMessageContent = (content: string, isAgent: boolean) => {
+    const rawLines = content.split('\n');
+    const nodes: React.ReactNode[] = [];
+    let lastWasBlank = false;
+
+    rawLines.forEach((rawLine, idx) => {
+      const trimmed = rawLine.trim();
+
+      if (!trimmed) {
+        if (!lastWasBlank && nodes.length > 0) {
+          nodes.push(<div key={`gap-${idx}`} className="h-1" aria-hidden="true" />);
+          lastWasBlank = true;
+        }
+        return;
+      }
+      lastWasBlank = false;
+
+      // Horizontal rule (--- / *** / ___)
+      if (/^(?:-{3,}|_{3,}|\*{3,})$/.test(trimmed)) {
+        nodes.push(
+          <hr
+            key={`hr-${idx}`}
+            className={isAgent ? 'my-1.5 border-[#EAE0D5]' : 'my-1.5 border-white/25'}
+          />
+        );
+        return;
+      }
+
+      // Headings (### / ## / #)
+      const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const headingText = headingMatch[2];
+        const sizeClass = level === 3 ? 'text-[12.5px]' : 'text-[13.5px]';
+        nodes.push(
+          <h4
+            key={`h-${idx}`}
+            className={`font-extrabold ${sizeClass} leading-snug pt-0.5 ${
+              isAgent ? 'text-[#1C1613]' : 'text-white'
+            }`}
+          >
+            {renderInlineMarkdown(headingText, isAgent)}
+          </h4>
+        );
+        return;
+      }
+
+      const isIndented = rawLine.search(/\S/) >= 2;
+
+      // Bullet items (•, -, *)
+      const bulletMatch = trimmed.match(/^(?:•\s*|[-*]\s+)(.+)$/);
+      if (bulletMatch) {
+        nodes.push(
+          <div
+            key={`ul-${idx}`}
+            className={`flex items-start gap-2 ${isIndented ? 'pl-3.5' : 'pl-0.5'}`}
+          >
+            <span
+              aria-hidden="true"
+              className={`shrink-0 mt-[1px] font-bold ${
+                isAgent ? 'text-[#D9461E]' : 'text-white/90'
+              }`}
+            >
+              •
+            </span>
+            <span className="flex-1 leading-relaxed">
+              {renderInlineMarkdown(bulletMatch[1], isAgent)}
+            </span>
+          </div>
+        );
+        return;
+      }
+
+      // Numbered list items (1., 2., 3., 4., ...)
+      const numberedMatch = trimmed.match(/^(\d+\.)\s+(.+)$/);
+      if (numberedMatch) {
+        nodes.push(
+          <div
+            key={`ol-${idx}`}
+            className={`flex items-start gap-1.5 ${isIndented ? 'pl-3.5' : 'pl-0.5'}`}
+          >
+            <span
+              className={`shrink-0 font-bold ${isAgent ? 'text-[#D9461E]' : 'text-white'}`}
+            >
+              {numberedMatch[1]}
+            </span>
+            <span className="flex-1 leading-relaxed">
+              {renderInlineMarkdown(numberedMatch[2], isAgent)}
+            </span>
+          </div>
+        );
+        return;
+      }
+
+      // Standard paragraph line
+      nodes.push(
+        <p key={`p-${idx}`} className="leading-relaxed">
+          {renderInlineMarkdown(trimmed, isAgent)}
+        </p>
       );
     });
+
+    return nodes;
   };
 
   return (
     <>
       {/* 1. FLOATING ACTION BUTTON (FAB) */}
       <div
-        className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-50 flex items-center gap-2"
+        className={`fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-50 items-center gap-2 ${
+          isOpen ? 'hidden md:flex' : 'flex'
+        }`}
         role="region"
         aria-label="Tombol Chat Asisten AI"
       >
         {!isOpen && (
-          <div
+          <button
+            type="button"
             onClick={() => setIsOpen(true)}
-            className="hidden sm:flex items-center gap-1.5 px-3.5 py-2 bg-white text-[#1E1715] text-xs font-semibold rounded-full shadow-lg border border-[#F0E5E1] cursor-pointer hover:border-[#FF5722] hover:text-[#FF5722] transition-all transform hover:scale-105 active:scale-95 animate-in fade-in slide-in-from-right-3"
+            className="hidden sm:flex items-center gap-1.5 px-3.5 py-2 bg-white text-[#1C1613] text-xs font-semibold rounded-full shadow-lg border border-[#EAE0D5] cursor-pointer hover:border-[#D9461E] hover:text-[#D9461E] transition-all transform hover:scale-105 active:scale-95"
           >
-            <Sparkles className="w-3.5 h-3.5 text-[#FF5722]" />
+            <Sparkles className="w-3.5 h-3.5 text-[#D9461E]" />
             <span>Tanya Chef AI</span>
-          </div>
+          </button>
         )}
 
         <button
           type="button"
           onClick={() => setIsOpen(prev => !prev)}
-          className={`relative group p-3.5 sm:p-4 rounded-full shadow-2xl transition-all duration-300 transform active:scale-95 flex items-center justify-center focus:outline-none focus:ring-4 focus:ring-[#FF5722]/30 ${
+          className={`relative group p-3.5 sm:p-4 rounded-full shadow-2xl transition-all duration-300 transform active:scale-95 flex items-center justify-center focus:outline-none focus:ring-4 focus:ring-[#D64018]/30 cursor-pointer ${
             isOpen
-              ? 'bg-[#1E1715] text-white hover:bg-[#322724] rotate-90'
-              : 'bg-[#FF5722] text-white hover:bg-[#E64A19] hover:scale-105'
+              ? 'bg-[#1B1411] text-white hover:bg-[#322724] rotate-90'
+              : 'bg-[#1B1411] text-white hover:bg-[#D64018] hover:scale-105'
           }`}
           aria-label={isOpen ? 'Tutup Jendela Chat' : 'Buka Chat Asisten BEMAS'}
           title={isOpen ? 'Tutup Chat' : 'Buka Chat dengan Chef AI BEMAS'}
@@ -189,18 +356,18 @@ export function FloatingChatbot({
         </button>
       </div>
 
-      {/* 2. DEDICATED CHAT OVERLAY WINDOW (SYSTEM OVERLAY) */}
+      {/* 2. DEDICATED CHAT OVERLAY WINDOW */}
       {isOpen && (
         <section
           aria-label="Jendela Chat Asisten AI BEMAS"
-          className="fixed bottom-36 md:bottom-24 right-4 sm:right-6 z-50 w-[calc(100vw-2rem)] sm:w-[410px] h-[550px] max-h-[80vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-[#F0E5E1] overflow-hidden transition-all duration-300 ease-out animate-in fade-in zoom-in-95 slide-in-from-bottom-5"
+          className="fixed bottom-20 md:bottom-24 inset-x-3 sm:inset-x-auto sm:right-6 z-50 sm:w-[410px] h-[min(540px,calc(100dvh-7.5rem))] flex flex-col bg-white rounded-2xl shadow-2xl border border-[#EAE0D5] overflow-hidden animate-bemas-pop"
           style={{ willChange: 'transform, opacity' }}
         >
           {/* HEADER JENDELA CHAT */}
-          <header className="px-4 py-3.5 bg-[#FFF8F6] border-b border-[#F0E5E1] flex items-center justify-between gap-3 select-none flex-shrink-0">
-            <div className="flex items-center gap-3 min-w-0">
+          <header className="px-3.5 sm:px-4 py-3.5 bg-[#FAF6F0] border-b border-[#EAE0D5] flex items-center justify-between gap-2 select-none flex-shrink-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
               <div className="relative flex-shrink-0">
-                <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-[#FF5722] to-[#FF8A65] flex items-center justify-center text-white shadow-md">
+                <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-[#D9461E] to-[#F2744B] flex items-center justify-center text-white shadow-md">
                   <ChefHat className="w-5 h-5" />
                 </div>
                 <span
@@ -209,15 +376,15 @@ export function FloatingChatbot({
                 />
               </div>
               <div className="min-w-0">
-                <h3 className="font-extrabold text-[#1E1715] text-sm truncate flex items-center gap-1.5">
+                <h3 className="font-extrabold text-[#1C1613] text-sm truncate flex items-center gap-1.5">
                   Chef AI BEMAS
-                  <span className="px-1.5 py-0.5 bg-orange-100 text-[#FF5722] text-[10px] font-bold rounded-md">
+                  <span className="px-1.5 py-0.5 bg-[#FDF0EB] border border-[#F5C6B8] text-[#D9461E] text-[10px] font-bold rounded-md shrink-0">
                     Agen
                   </span>
                 </h3>
-                <p className="text-[11px] text-[#786C68] truncate flex items-center gap-1">
-                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                  Asisten Kuliner Pribadi • Siap Membantu
+                <p className="text-[10.5px] sm:text-[11px] leading-tight text-[#6B5E57] flex items-center gap-1">
+                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+                  <span>Asisten Kuliner Pribadi • Siap Membantu</span>
                 </p>
               </div>
             </div>
@@ -227,7 +394,7 @@ export function FloatingChatbot({
               <button
                 type="button"
                 onClick={handleResetChat}
-                className="p-1.5 text-[#786C68] hover:text-[#1E1715] hover:bg-white rounded-lg transition-colors"
+                className="p-1.5 text-[#6B5E57] hover:text-[#1C1613] hover:bg-white rounded-lg transition-colors cursor-pointer"
                 title="Mulai Ulang Obrolan"
                 aria-label="Mulai Ulang Obrolan"
               >
@@ -236,7 +403,7 @@ export function FloatingChatbot({
               <button
                 type="button"
                 onClick={() => setIsOpen(false)}
-                className="p-1.5 text-[#786C68] hover:text-[#FF5722] hover:bg-white rounded-lg transition-colors flex items-center gap-1 text-xs font-semibold"
+                className="p-1.5 text-[#6B5E57] hover:text-[#D9461E] hover:bg-white rounded-lg transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
                 title="Tutup Chat"
                 aria-label="Tutup Chat"
               >
@@ -248,7 +415,7 @@ export function FloatingChatbot({
 
           {/* AREA PERCAKAPAN (CONVERSATION STREAM) */}
           <div
-            className="flex-1 overflow-y-auto p-4 space-y-3.5 bg-gradient-to-b from-[#FFFBF9] via-white to-[#FFFBF9] text-xs leading-relaxed"
+            className="flex-1 overflow-y-auto p-4 space-y-3.5 bg-gradient-to-b from-[#FAF6F0]/60 via-white to-[#FAF6F0]/50 text-xs leading-relaxed"
             role="log"
             aria-live="polite"
           >
@@ -259,15 +426,19 @@ export function FloatingChatbot({
                   key={msg.id || index}
                   className={`flex flex-col ${isAgent ? 'items-start' : 'items-end'}`}
                 >
-                  <div className={`flex items-end gap-2 max-w-[88%] ${isAgent ? 'flex-row' : 'flex-row-reverse'}`}>
+                  <div
+                    className={`flex items-end gap-2 max-w-[88%] ${
+                      isAgent ? 'flex-row' : 'flex-row-reverse'
+                    }`}
+                  >
                     {/* Avatar Bubble */}
                     <div className="flex-shrink-0 mb-1">
                       {isAgent ? (
-                        <div className="w-7 h-7 rounded-full bg-[#FF5722] text-white flex items-center justify-center text-[10px] shadow-xs">
+                        <div className="w-7 h-7 rounded-full bg-[#D9461E] text-white flex items-center justify-center text-[10px] shadow-xs">
                           <Bot className="w-4 h-4" />
                         </div>
                       ) : (
-                        <div className="w-7 h-7 rounded-full bg-[#1E1715] text-white flex items-center justify-center text-[10px] shadow-xs">
+                        <div className="w-7 h-7 rounded-full bg-[#1C1613] text-white flex items-center justify-center text-[10px] shadow-xs">
                           <UserIcon className="w-3.5 h-3.5" />
                         </div>
                       )}
@@ -277,27 +448,28 @@ export function FloatingChatbot({
                     <div
                       className={`rounded-2xl p-3.5 shadow-xs transition-all ${
                         isAgent
-                          ? 'bg-white border border-[#F0E5E1] text-[#2C201C] rounded-bl-xs'
-                          : 'bg-[#FF5722] text-white rounded-br-xs shadow-md'
+                          ? 'bg-white border border-[#EAE0D5] text-[#1C1613] rounded-bl-xs'
+                          : 'bg-[#D9461E] text-white rounded-br-xs shadow-md'
                       }`}
                     >
-                      <div className="whitespace-pre-wrap break-words">
-                        {renderMessageContent(msg.text)}
+                      <div className="break-words space-y-1">
+                        {renderMessageContent(msg.text, isAgent)}
                       </div>
 
                       {/* Saran Cepat jika ada di pesan awal */}
                       {isAgent && msg.suggestions && msg.suggestions.length > 0 && (
-                        <div className="mt-3 pt-2.5 border-t border-[#F5EBE7] space-y-1.5">
-                          <p className="text-[10px] font-bold text-[#786C68] uppercase tracking-wider flex items-center gap-1">
-                            <Sparkles className="w-3 h-3 text-[#FF5722]" /> Saran Pertanyaan Cepat:
+                        <div className="mt-3 pt-2.5 border-t border-[#EAE0D5] space-y-1.5">
+                          <p className="text-[10px] font-bold text-[#6B5E57] uppercase tracking-wider flex items-center gap-1">
+                            <Sparkles className="w-3 h-3 text-[#D9461E]" /> Saran Pertanyaan Cepat:
                           </p>
                           <div className="flex flex-wrap gap-1.5">
                             {msg.suggestions.map((sug, sIdx) => (
                               <button
                                 key={sIdx}
                                 type="button"
+                                disabled={isThinking}
                                 onClick={() => handleSendMessage(sug)}
-                                className="text-left text-[11px] font-medium px-2.5 py-1 bg-[#FFF5F2] hover:bg-[#FFEAE4] text-[#E64A19] rounded-lg border border-[#FFDCD3] transition-colors active:scale-95"
+                                className="text-left text-[11px] font-medium px-2.5 py-1 bg-[#FDF0EB] hover:bg-[#FAE2D8] text-[#B83714] rounded-lg border border-[#F5C6B8] transition-colors active:scale-95 disabled:opacity-50 cursor-pointer"
                               >
                                 {sug}
                               </button>
@@ -308,8 +480,8 @@ export function FloatingChatbot({
 
                       {/* Timestamp */}
                       <div
-                        className={`text-[9px] mt-1.5 flex items-center justify-end ${
-                          isAgent ? 'text-[#9E8E89]' : 'text-white/80'
+                        className={`text-[10px] mt-1.5 flex items-center justify-end ${
+                          isAgent ? 'text-[#6B5E57]' : 'text-white/90'
                         }`}
                       >
                         {msg.timestamp}
@@ -323,14 +495,16 @@ export function FloatingChatbot({
             {/* Bouncing Typing Indicator */}
             {isThinking && (
               <div className="flex items-end gap-2 max-w-[85%]">
-                <div className="w-7 h-7 rounded-full bg-[#FF5722] text-white flex items-center justify-center text-[10px] flex-shrink-0">
+                <div className="w-7 h-7 rounded-full bg-[#D9461E] text-white flex items-center justify-center text-[10px] flex-shrink-0">
                   <Bot className="w-4 h-4" />
                 </div>
-                <div className="bg-white border border-[#F0E5E1] rounded-2xl rounded-bl-xs px-4 py-3 shadow-xs flex items-center gap-1.5">
-                  <div className="w-2 h-2 rounded-full bg-[#FF5722] animate-bounce [animation-delay:-0.3s]"></div>
-                  <div className="w-2 h-2 rounded-full bg-[#FF5722] animate-bounce [animation-delay:-0.15s]"></div>
-                  <div className="w-2 h-2 rounded-full bg-[#FF5722] animate-bounce"></div>
-                  <span className="text-[11px] text-[#786C68] ml-2">Chef AI sedang meracik jawaban...</span>
+                <div className="bg-white border border-[#EAE0D5] rounded-2xl rounded-bl-xs px-4 py-3 shadow-xs flex items-center gap-1.5">
+                  <div className="w-2 h-2 rounded-full bg-[#D9461E] animate-bounce [animation-delay:-0.3s]"></div>
+                  <div className="w-2 h-2 rounded-full bg-[#D9461E] animate-bounce [animation-delay:-0.15s]"></div>
+                  <div className="w-2 h-2 rounded-full bg-[#D9461E] animate-bounce"></div>
+                  <span className="text-[11px] text-[#6B5E57] ml-2">
+                    Chef AI sedang meracik jawaban...
+                  </span>
                 </div>
               </div>
             )}
@@ -339,7 +513,7 @@ export function FloatingChatbot({
           </div>
 
           {/* AREA INPUT (Terletak di bagian paling bawah) */}
-          <footer className="p-3 bg-white border-t border-[#F0E5E1] flex-shrink-0">
+          <footer className="p-3 bg-white border-t border-[#EAE0D5] flex-shrink-0">
             <form
               onSubmit={e => {
                 e.preventDefault();
@@ -354,13 +528,13 @@ export function FloatingChatbot({
                 onChange={e => setInputMessage(e.target.value)}
                 placeholder="Tanyakan resep, bahan, gizi, atau tips koki..."
                 disabled={isThinking}
-                className="flex-1 text-xs px-3.5 py-2.5 rounded-xl border border-[#E0D3CE] focus:outline-none focus:border-[#FF5722] focus:ring-2 focus:ring-[#FF5722]/20 bg-[#FFFBF9] text-[#1E1715] placeholder:text-[#A0938E] disabled:opacity-60 transition-all"
+                className="flex-1 text-xs px-3.5 py-2.5 rounded-xl border border-[#EAE0D5] focus:outline-none focus:border-[#D9461E] focus:ring-2 focus:ring-[#D9461E]/20 bg-[#FAF6F0] text-[#1C1613] placeholder:text-[#6B5E57]/75 disabled:opacity-60 transition-all"
                 aria-label="Ketik pesan untuk Chef AI"
               />
               <button
                 type="submit"
                 disabled={!inputMessage.trim() || isThinking}
-                className="px-3.5 py-2.5 bg-[#FF5722] hover:bg-[#E64A19] text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-md hover:shadow-lg transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                className="px-3.5 py-2.5 bg-[#D9461E] hover:bg-[#C03A16] text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-md hover:shadow-lg transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0 cursor-pointer"
                 aria-label="Kirim Pesan"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -368,9 +542,13 @@ export function FloatingChatbot({
               </button>
             </form>
 
-            <div className="mt-2 flex items-center justify-between text-[10px] text-[#9E8E89] px-1">
+            <div className="mt-2 flex items-center justify-between text-[10px] text-[#6B5E57] px-1">
               <span className="flex items-center gap-1">
-                <HelpCircle className="w-3 h-3 text-[#FF5722]" /> Tekan <kbd className="px-1 py-0.5 bg-slate-100 rounded border border-slate-200 font-mono text-[9px]">Enter</kbd> untuk mengirim
+                <HelpCircle className="w-3 h-3 text-[#D9461E]" /> Tekan{' '}
+                <kbd className="px-1 py-0.5 bg-[#FAF6F0] rounded border border-[#EAE0D5] text-[#1C1613] font-mono text-[9px]">
+                  Enter
+                </kbd>{' '}
+                untuk mengirim
               </span>
               {(onNavigateToRecipe || onNavigateToMap) && (
                 <div className="flex items-center gap-2 font-medium">
@@ -381,7 +559,7 @@ export function FloatingChatbot({
                         setIsOpen(false);
                         onNavigateToRecipe();
                       }}
-                      className="hover:text-[#FF5722] underline"
+                      className="hover:text-[#D9461E] underline cursor-pointer"
                     >
                       Buka Resep AI
                     </button>
@@ -393,7 +571,7 @@ export function FloatingChatbot({
                         setIsOpen(false);
                         onNavigateToMap();
                       }}
-                      className="hover:text-[#FF5722] underline"
+                      className="hover:text-[#D9461E] underline cursor-pointer"
                     >
                       Buka Kuliner
                     </button>
