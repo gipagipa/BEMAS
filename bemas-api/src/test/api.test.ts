@@ -1,0 +1,1456 @@
+import request from 'supertest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { createApp } from '../app';
+import { config, loadConfig } from '../config/env';
+import { INITIAL_PLACES } from '../db/initialSeedData';
+import { InMemoryDataStore } from '../db/store';
+import { mapOsmElementToCandidate, OsmFetcher } from '../services/osmOverpass';
+import { createDefaultMailSender, MailSender } from '../services/mailService';
+import {
+  computeWeeklyReport,
+  createInitialProState,
+  getMonthKey,
+  getTodayIsoDate,
+  ingredientsMatch,
+  parseReceiptTextOrMarketPhoto,
+  recomputeShoppingList,
+  reconcileProStateOnLoad,
+  replanUpcomingDays
+} from '../services/proKitchenService';
+
+interface RecordedEmail {
+  kind: 'reset' | 'reply' | 'reminder';
+  to: string;
+  resetUrl?: string;
+  subject?: string;
+  adminReply?: string;
+  message?: string;
+}
+
+describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
+  let app: ReturnType<typeof createApp>;
+  let sentEmails: RecordedEmail[];
+
+  beforeEach(async () => {
+    sentEmails = [];
+    const mailSender: MailSender = {
+      async sendPasswordResetEmail(params) {
+        sentEmails.push({ kind: 'reset', to: params.to, resetUrl: params.resetUrl });
+        return { sent: true, provider: 'smtp' };
+      },
+      async sendIssueReplyEmail(params) {
+        sentEmails.push({
+          kind: 'reply',
+          to: params.to,
+          subject: params.subject,
+          adminReply: params.adminReply
+        });
+        return { sent: true, provider: 'smtp' };
+      },
+      async sendKitchenReminderEmail(params) {
+        sentEmails.push({
+          kind: 'reminder',
+          to: params.to,
+          subject: params.title,
+          message: params.message
+        });
+        return { sent: true, provider: 'smtp' };
+      }
+    };
+    const store = await InMemoryDataStore.createSeeded('Password123!');
+    app = createApp(store, { enableRateLimit: false, mailSender });
+  });
+
+  it('GET /api/v1/health mengembalikan status ok & database connected', async () => {
+    const res = await request(app).get('/api/v1/health');
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.database).toBe('connected');
+  });
+
+  it('FR-01: registrasi user berhasil, menolak duplikat email, dan menolak eskalasi role admin/mitra', async () => {
+    const badRole = await request(app).post('/api/v1/auth/register').send({
+      name: 'Hacker Admin',
+      email: 'hacker@bemas.id',
+      password: 'Password123!',
+      role: 'admin'
+    });
+    expect(badRole.status).toBe(403);
+
+    const badMitraRole = await request(app).post('/api/v1/auth/register').send({
+      name: 'Pendaftar Mitra',
+      email: 'mitra@bemas.id',
+      password: 'Password123!',
+      role: 'mitra'
+    });
+    expect(badMitraRole.status).toBe(403);
+
+    const created = await request(app).post('/api/v1/auth/register').send({
+      name: 'Budi Santoso',
+      email: 'budi@itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.user.email).toBe('budi@itk.ac.id');
+    expect(created.body.user.role).toBe('user');
+    expect(created.body.user.passwordHash).toBeUndefined();
+
+    const dup = await request(app).post('/api/v1/auth/register').send({
+      name: 'Budi Dua',
+      email: 'BUDI@itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(dup.status).toBe(409);
+  });
+
+  it('FR-02 & NFR-05: login sukses menerbitkan JWT, dan 5x gagal mengunci akun (429)', async () => {
+    const okLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(okLogin.status).toBe(200);
+    expect(okLogin.body.token).toBeTruthy();
+
+    const meRes = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${okLogin.body.token}`);
+    expect(meRes.status).toBe(200);
+    expect(meRes.body.user.email).toBe('giva@student.itk.ac.id');
+
+    for (let i = 0; i < 4; i++) {
+      const fail = await request(app).post('/api/v1/auth/login').send({
+        email: 'giva@student.itk.ac.id',
+        password: 'SalahPassword1!'
+      });
+      expect(fail.status).toBe(401);
+    }
+
+    const fifth = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'SalahPassword1!'
+    });
+    expect(fifth.status).toBe(429);
+    expect(fifth.body.lockedUntil).toBeGreaterThan(Date.now());
+
+    const lockedCorrect = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(lockedCorrect.status).toBe(429);
+  });
+
+  it('FR-04: endpoint publik places mendukung pencarian, filter kategori, dan urut terdekat (Haversine)', async () => {
+    const res = await request(app)
+      .get('/api/v1/places')
+      .query({ lat: -1.1501, lng: 116.8617, sort: 'nearest', category: 'Warung Makan' });
+    expect(res.status).toBe(200);
+    expect(res.body.places.length).toBeGreaterThan(0);
+    const distances = res.body.places.map((p: { distanceKm: number }) => p.distanceKm);
+    const sorted = [...distances].sort((a, b) => a - b);
+    expect(distances).toEqual(sorted);
+  });
+
+  it('FR-08..FR-10: akses admin dibatasi RBAC, CRUD + Soft Delete & Restore berjalan penuh', async () => {
+    const userLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const userToken = userLogin.body.token;
+
+    const forbidden = await request(app)
+      .get('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(forbidden.status).toBe(403);
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const adminToken = adminLogin.body.token;
+
+    const adminPlacesRes = await request(app)
+      .get('/api/v1/admin/places?includeDeleted=true')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminPlacesRes.status).toBe(200);
+    expect(adminPlacesRes.body.usersCount).toBe(4);
+
+    const created = await request(app)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Warung Baru Kampus',
+        category: 'Warung Makan',
+        address: 'Jl. Soekarno Hatta Km 15, Balikpapan',
+        lat: -1.152,
+        lng: 116.863,
+        operatingHours: '08:00 - 20:00 WITA',
+        featuredMenu: 'Nasi Kuning Ikan Haruan',
+        priceRange: 'Murah',
+        menuList: [{ name: 'Nasi Kuning Spesial', price: 15000, isPopular: true }]
+      });
+    expect(created.status).toBe(201);
+    const placeId = created.body.place.id;
+
+    const updated = await request(app)
+      .patch(`/api/v1/admin/places/${placeId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ name: 'Warung Baru Kampus Revisi' });
+    expect(updated.status).toBe(200);
+    expect(updated.body.place.name).toBe('Warung Baru Kampus Revisi');
+
+    const del = await request(app)
+      .delete(`/api/v1/admin/places/${placeId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(del.status).toBe(200);
+
+    const publicAfterDelete = await request(app).get('/api/v1/places');
+    expect(publicAfterDelete.body.places.some((p: { id: string }) => p.id === placeId)).toBe(false);
+
+    const restore = await request(app)
+      .post(`/api/v1/admin/places/${placeId}/restore`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(restore.status).toBe(200);
+    expect(restore.body.place.deletedAt).toBeNull();
+  });
+
+  it('FR-05 & FR-06: menyimpan dan menghapus favorit resep serta tempat kuliner', async () => {
+    const login = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const token = login.body.token;
+
+    const toggleRec = await request(app)
+      .post('/api/v1/favorites/recipes/toggle')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        recipe: {
+          id: 'rec-test-1',
+          title: 'Telur Dadar Padang',
+          description: 'Tebal dan gurih',
+          matchedIngredients: ['telur'],
+          additionalIngredients: ['daun bawang'],
+          prepTime: '15 Menit',
+          difficulty: 'Mudah',
+          servings: 2,
+          steps: ['Kocok telur dan goreng.'],
+          source: 'Curated'
+        }
+      });
+    expect(toggleRec.status).toBe(200);
+    expect(toggleRec.body.favorited).toBe(true);
+
+    const listRec = await request(app)
+      .get('/api/v1/favorites/recipes')
+      .set('Authorization', `Bearer ${token}`);
+    expect(listRec.body.recipes).toHaveLength(1);
+
+    const togglePlace = await request(app)
+      .post('/api/v1/favorites/places/toggle')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ placeId: 'place-salwa' });
+    expect(togglePlace.status).toBe(200);
+    expect(togglePlace.body.favorited).toBe(true);
+
+    const listPlace = await request(app)
+      .get('/api/v1/favorites/places')
+      .set('Authorization', `Bearer ${token}`);
+    expect(listPlace.body.places).toHaveLength(1);
+    expect(listPlace.body.places[0].id).toBe('place-salwa');
+  });
+
+  it('FR-07 & FR-11: pengguna mengirim laporan kendala, admin membalas & menyelesaikan laporan', async () => {
+    const userLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const userToken = userLogin.body.token;
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const adminToken = adminLogin.body.token;
+
+    const submit = await request(app)
+      .post('/api/v1/reports')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        name: 'Giva Asilah',
+        email: 'giva@student.itk.ac.id',
+        category: 'Data Kuliner Tidak Akurat',
+        subject: 'Jam buka Warung Rahmad berubah',
+        description: 'Saat ini buka mulai pukul 10:00 WITA.'
+      });
+    expect(submit.status).toBe(201);
+    expect(submit.body.report.status).toBe('Baru');
+    const reportId = submit.body.report.id;
+
+    const reply = await request(app)
+      .patch(`/api/v1/admin/reports/${reportId}/reply`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        status: 'Selesai',
+        adminReply: 'Terima kasih laporannya, jam buka sudah kami perbarui di peta.'
+      });
+    expect(reply.status).toBe(200);
+    expect(reply.body.report.status).toBe('Selesai');
+    expect(reply.body.report.adminReply).toContain('perbarui');
+    expect(reply.body.emailSent).toBe(true);
+    expect(reply.body.report.emailSentAt).toBeTruthy();
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0].kind).toBe('reply');
+    expect(sentEmails[0].to).toBe('giva@student.itk.ac.id');
+
+    const myReports = await request(app)
+      .get('/api/v1/reports/my')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(myReports.status).toBe(200);
+    expect(myReports.body.reports[0].status).toBe('Selesai');
+    expect(myReports.body.reports[0].adminReply).toContain('perbarui');
+  });
+
+  it('FR-11 resilience: balasan laporan tetap tersimpan (HTTP 200) meski provider email sedang tidak aktif/gagal', async () => {
+    const seededStore = await InMemoryDataStore.createSeeded('Password123!');
+    const fallbackMailSender: MailSender = {
+      async sendPasswordResetEmail() {
+        return { sent: false, provider: 'log' };
+      },
+      async sendIssueReplyEmail() {
+        return { sent: false, provider: 'log', error: 'SMTP tidak dikonfigurasi' };
+      },
+      async sendKitchenReminderEmail() {
+        return { sent: false, provider: 'log', error: 'SMTP tidak dikonfigurasi' };
+      }
+    };
+    const fallbackApp = createApp(seededStore, {
+      enableRateLimit: false,
+      mailSender: fallbackMailSender
+    });
+
+    const repRes = await request(fallbackApp).post('/api/v1/reports').send({
+      name: 'Budi',
+      email: 'budi@itk.ac.id',
+      category: 'Bug / Error Aplikasi',
+      subject: 'Peta lambat dimuat',
+      description: 'Peta lambat saat koneksi seluler.'
+    });
+    const adminLogin = await request(fallbackApp).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const replyRes = await request(fallbackApp)
+      .patch(`/api/v1/admin/reports/${repRes.body.report.id}/reply`)
+      .set('Authorization', `Bearer ${adminLogin.body.token}`)
+      .send({
+        status: 'Selesai',
+        adminReply: 'Kami sudah mengoptimalkan muatan peta.'
+      });
+
+    expect(replyRes.status).toBe(200);
+    expect(replyRes.body.emailSent).toBe(false);
+    expect(replyRes.body.emailProvider).toBe('log');
+    expect(replyRes.body.report.status).toBe('Selesai');
+  });
+
+  it('UC-02 Langkah 2a: lupa & reset password anti-enumeration, satu kali pakai, dan memulihkan lockout', async () => {
+    const unknownRes = await request(app).post('/api/v1/auth/forgot-password').send({
+      email: 'tidakada@itk.ac.id'
+    });
+    expect(unknownRes.status).toBe(200);
+    expect(sentEmails).toHaveLength(0);
+
+    // Kunci akun giva dengan 5x gagal login terlebih dahulu
+    for (let i = 0; i < 5; i++) {
+      await request(app).post('/api/v1/auth/login').send({
+        email: 'giva@student.itk.ac.id',
+        password: 'SalahPassword1!'
+      });
+    }
+
+    const forgotRes = await request(app).post('/api/v1/auth/forgot-password').send({
+      email: 'giva@student.itk.ac.id'
+    });
+    expect(forgotRes.status).toBe(200);
+    expect(forgotRes.body.token).toBeUndefined();
+    expect(sentEmails).toHaveLength(1);
+
+    const resetUrl = sentEmails[0].resetUrl || '';
+    const tokenMatch = resetUrl.match(/token=([a-f0-9]+)/i);
+    expect(tokenMatch).not.toBeNull();
+    const rawToken = tokenMatch![1];
+
+    // Password lemah ditolak tanpa menghanguskan token
+    const weakRes = await request(app).post('/api/v1/auth/reset-password').send({
+      token: rawToken,
+      newPassword: 'lemah'
+    });
+    expect(weakRes.status).toBe(400);
+
+    // Password kuat berhasil reset & membersihkan lockout
+    const okReset = await request(app).post('/api/v1/auth/reset-password').send({
+      token: rawToken,
+      newPassword: 'PasswordBaru99!'
+    });
+    expect(okReset.status).toBe(200);
+
+    // Password lama gagal, password baru berhasil
+    const oldLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(oldLogin.status).toBe(401);
+
+    const newLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'PasswordBaru99!'
+    });
+    expect(newLogin.status).toBe(200);
+    expect(newLogin.body.token).toBeTruthy();
+
+    // Pakai ulang token yang sama harus ditolak
+    const reuseRes = await request(app).post('/api/v1/auth/reset-password').send({
+      token: rawToken,
+      newPassword: 'PasswordBaru100!'
+    });
+    expect(reuseRes.status).toBe(400);
+  });
+
+  it('FR-03: endpoint /api/v1/ai/status dan /api/v1/ai/cache menyimpan serta mengambil cache resep', async () => {
+    const statusRes = await request(app).get('/api/v1/ai/status');
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.success).toBe(true);
+
+    const cachePayload = {
+      cacheKey: 'bawang|telur',
+      ingredientsKey: 'bawang, telur',
+      modelUsed: 'BEMAS Local AI',
+      recipes: [
+        {
+          id: 'rec-cache-1',
+          title: 'Orak Arik Telur Bawang',
+          description: 'Cepat dan gurih',
+          matchedIngredients: ['telur', 'bawang'],
+          additionalIngredients: ['garam'],
+          prepTime: '10 Menit',
+          difficulty: 'Mudah',
+          servings: 2,
+          steps: ['Tumis bawang dan orak-arik telur.'],
+          source: 'AI-Generated'
+        }
+      ]
+    };
+
+    const unauthCache = await request(app).post('/api/v1/ai/cache').send(cachePayload);
+    expect(unauthCache.status).toBe(401);
+
+    const loginRes = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const userToken = loginRes.body.token as string;
+
+    const saveCache = await request(app)
+      .post('/api/v1/ai/cache')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send(cachePayload);
+    expect(saveCache.status).toBe(201);
+
+    const getCache = await request(app).get('/api/v1/ai/cache/bawang%7Ctelur');
+    expect(getCache.status).toBe(200);
+    expect(getCache.body.entry.recipes[0].title).toBe('Orak Arik Telur Bawang');
+  });
+
+  it('SRS 1.3: pengguna dapat memperbarui nama profil dan mengubah kata sandi akun', async () => {
+    const login = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const token = login.body.token;
+
+    const updProfile = await request(app)
+      .patch('/api/v1/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'Giva Asilah Updated' });
+    expect(updProfile.status).toBe(200);
+    expect(updProfile.body.user.name).toBe('Giva Asilah Updated');
+
+    const badPass = await request(app)
+      .patch('/api/v1/auth/password')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ currentPassword: 'SalahPassword1!', newPassword: 'NewPassword123!' });
+    expect(badPass.status).toBe(401);
+
+    const okPass = await request(app)
+      .patch('/api/v1/auth/password')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ currentPassword: 'Password123!', newPassword: 'NewPassword123!' });
+    expect(okPass.status).toBe(200);
+
+    const loginNew = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'NewPassword123!'
+    });
+    expect(loginNew.status).toBe(200);
+  });
+
+  it('Admin OSM Importer: memetakan elemen OpenStreetMap, mendeteksi duplikat, menegakkan RBAC, dan mendukung impor 1-klik', async () => {
+    const cafeCandidate = mapOsmElementToCandidate(
+      {
+        type: 'node',
+        id: 1001,
+        lat: -1.151,
+        lon: 116.862,
+        tags: {
+          name: 'Kopi Senja Karang Joang',
+          amenity: 'cafe',
+          cuisine: 'coffee_shop',
+          'addr:street': 'Jl. Soekarno Hatta Km 14',
+          opening_hours: '08:00 - 22:00'
+        }
+      },
+      -1.1525,
+      116.863,
+      INITIAL_PLACES
+    );
+    expect(cafeCandidate).not.toBeNull();
+    expect(cafeCandidate!.category).toBe('Cafe');
+    expect(cafeCandidate!.alreadyExists).toBe(false);
+    expect(cafeCandidate!.menuList.length).toBeGreaterThanOrEqual(1);
+
+    const baksoCandidate = mapOsmElementToCandidate(
+      {
+        type: 'way',
+        id: 1002,
+        center: { lat: -1.153, lon: 116.864 },
+        tags: {
+          name: 'Bakso Solo Mas Budi',
+          amenity: 'restaurant'
+        }
+      },
+      -1.1525,
+      116.863,
+      INITIAL_PLACES
+    );
+    expect(baksoCandidate).not.toBeNull();
+    expect(baksoCandidate!.category).toBe('Bakso & Mie');
+
+    const unnamed = mapOsmElementToCandidate(
+      {
+        type: 'node',
+        id: 1003,
+        lat: -1.15,
+        lon: 116.86,
+        tags: { amenity: 'restaurant' }
+      },
+      -1.1525,
+      116.863,
+      INITIAL_PLACES
+    );
+    expect(unnamed).toBeNull();
+
+    const genericName = mapOsmElementToCandidate(
+      {
+        type: 'node',
+        id: 1005,
+        lat: -1.15,
+        lon: 116.86,
+        tags: { name: 'Restoran', amenity: 'restaurant' }
+      },
+      -1.1525,
+      116.863,
+      INITIAL_PLACES
+    );
+    expect(genericName).toBeNull();
+
+    const duplicateCandidate = mapOsmElementToCandidate(
+      {
+        type: 'node',
+        id: 1004,
+        lat: -1.152,
+        lon: 116.8635,
+        tags: {
+          name: 'Ayam Bakar Salwa',
+          amenity: 'restaurant'
+        }
+      },
+      -1.1525,
+      116.863,
+      INITIAL_PLACES
+    );
+    expect(duplicateCandidate?.alreadyExists).toBe(true);
+
+    const seededStore = await InMemoryDataStore.createSeeded('Password123!');
+    const mockOsmFetcher: OsmFetcher = async ({ lat, lng, radiusMeters, existingPlaces }) => {
+      const mapped = mapOsmElementToCandidate(
+        {
+          type: 'node',
+          id: 2001,
+          lat: -1.1518,
+          lon: 116.8628,
+          tags: {
+            name: 'Warung Kopi Kampus ITK',
+            amenity: 'cafe',
+            'addr:street': 'Jl. Sei Wain',
+            'addr:city': 'Balikpapan'
+          }
+        },
+        lat,
+        lng,
+        existingPlaces
+      );
+      return {
+        candidates: mapped ? [mapped] : [],
+        source: `mock-overpass:${radiusMeters}`
+      };
+    };
+    const osmApp = createApp(seededStore, { enableRateLimit: false, osmFetcher: mockOsmFetcher });
+
+    const userLogin = await request(osmApp).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const forbiddenOsm = await request(osmApp)
+      .get('/api/v1/admin/osm/nearby')
+      .set('Authorization', `Bearer ${userLogin.body.token}`);
+    expect(forbiddenOsm.status).toBe(403);
+
+    const adminLogin = await request(osmApp).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const adminToken = adminLogin.body.token;
+
+    const badCoords = await request(osmApp)
+      .get('/api/v1/admin/osm/nearby?lat=999&lng=116.863')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(badCoords.status).toBe(400);
+
+    const osmRes = await request(osmApp)
+      .get('/api/v1/admin/osm/nearby?lat=-1.1525&lng=116.863&radius=3000')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(osmRes.status).toBe(200);
+    expect(osmRes.body.success).toBe(true);
+    expect(osmRes.body.candidates).toHaveLength(1);
+    const candidate = osmRes.body.candidates[0];
+    expect(candidate.name).toBe('Warung Kopi Kampus ITK');
+
+    const imported = await request(osmApp)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: candidate.name,
+        category: candidate.category,
+        address: candidate.address,
+        lat: candidate.lat,
+        lng: candidate.lng,
+        operatingHours: candidate.operatingHours,
+        phone: candidate.phone,
+        featuredMenu: candidate.featuredMenu,
+        priceRange: candidate.priceRange,
+        imageUrl: candidate.imageUrl,
+        isVerified: true,
+        menuList: candidate.menuList
+      });
+    expect(imported.status).toBe(201);
+    expect(imported.body.place.name).toBe('Warung Kopi Kampus ITK');
+  });
+
+  it('FR-03 AI Proxy: mengembalikan 503 NO_API_KEY tanpa kunci, dan meneruskan format direct contents melalui header x-goog-api-key', async () => {
+    const noKeyRes = await request(app).post('/api/v1/ai/generate').send({
+      model: 'gemini-2.5-flash',
+      contents: [{ parts: [{ text: 'Halo' }] }]
+    });
+    expect(noKeyRes.status).toBe(503);
+    expect(noKeyRes.body.code).toBe('NO_API_KEY');
+
+    const badPayloadRes = await request(app)
+      .post('/api/v1/ai/generate')
+      .set('x-goog-api-key', 'AIzaSyTestHeaderKey')
+      .send({ model: 'gemini-2.5-flash' });
+    expect(badPayloadRes.status).toBe(400);
+  });
+
+  it('Fase 3 Hardening: fail-fast JWT_SECRET produksi, isolasi body 256kb (413), JSON rusak (400), password >128 char, TTL AI cache, & rate limiter (429)', async () => {
+    // 1. loadConfig fail-fast di NODE_ENV=production
+    expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow(/JWT_SECRET/);
+    expect(() =>
+      loadConfig({ NODE_ENV: 'production', JWT_SECRET: 'pendek123' })
+    ).toThrow(/JWT_SECRET/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'bemas-dev-jwt-secret-change-in-production-2026'
+      })
+    ).toThrow(/JWT_SECRET/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'bemas-docker-local-jwt-secret-key-2026-secure'
+      })
+    ).toThrow(/JWT_SECRET/);
+    const validProdCfg = loadConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'prod-secret-key-99887766554433221100-super-aman'
+    });
+    expect(validProdCfg.nodeEnv).toBe('production');
+    expect(validProdCfg.seedDemoData).toBe(false);
+    expect(validProdCfg.enablePaymentSandbox).toBe(false);
+
+    // 2. Payload > 256kb pada endpoint non-AI mengembalikan 413, dan JSON rusak mengembalikan 400
+    const largeBody = { email: 'giva@student.itk.ac.id', password: 'A'.repeat(300 * 1024) };
+    const tooLargeRes = await request(app).post('/api/v1/auth/login').send(largeBody);
+    expect(tooLargeRes.status).toBe(413);
+
+    const malformedRes = await request(app)
+      .post('/api/v1/auth/login')
+      .set('Content-Type', 'application/json')
+      .send('{"broken":');
+    expect(malformedRes.status).toBe(400);
+
+    // 3. Password > 128 karakter ditolak (anti-DoS bcrypt)
+    const longRegRes = await request(app).post('/api/v1/auth/register').send({
+      name: 'User Panjang',
+      email: 'panjang@itk.ac.id',
+      password: `Aa1${'x'.repeat(130)}`
+    });
+    expect(longRegRes.status).toBe(400);
+
+    const longLoginRes = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: `Aa1${'x'.repeat(130)}`
+    });
+    expect(longLoginRes.status).toBe(401);
+
+    // 4. TTL AI Cache kedaluwarsa mengembalikan 404
+    const loginForCache = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const cacheToken = loginForCache.body.token as string;
+    const expiredSave = await request(app)
+      .post('/api/v1/ai/cache')
+      .set('Authorization', `Bearer ${cacheToken}`)
+      .send({
+        cacheKey: 'recipes:expired-test',
+        ingredientsKey: 'telur',
+        recipes: [{ id: 'r-exp', title: 'Resep Kedaluwarsa', steps: ['Masak'] }],
+        modelUsed: 'gemini-2.5-flash',
+        expiresAt: Date.now() - 1000
+      });
+    expect(expiredSave.status).toBe(201);
+    const expiredRead = await request(app).get('/api/v1/ai/cache/recipes:expired-test');
+    expect(expiredRead.status).toBe(404);
+
+    // 5. Rate limiter mengembalikan 429 saat batas dilampaui
+    const seeded = await InMemoryDataStore.createSeeded('Password123!');
+    const limitedApp = createApp(seeded, { enableRateLimit: true });
+    let hit429 = false;
+    for (let i = 0; i < 25; i++) {
+      const r = await request(limitedApp).get('/api/v1/ai/models');
+      if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    expect(hit429).toBe(true);
+  });
+
+  it('Bug Hunt Regresi: tolak koordinat kosong/null (bukan 0,0), dukung partial PATCH koordinat, sanitasi cache/favorit, CORS trailing slash, & failover email Resend->Brevo', async () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'ganti_dengan_secret_acak_minimal_32_karakter_unik_vps'
+      })
+    ).toThrow(/JWT_SECRET/);
+
+    const corsCfg = loadConfig({
+      NODE_ENV: 'development',
+      CORS_ORIGIN: 'HTTPS://Bemas.Vercel.App/ , http://localhost:3000/'
+    });
+    expect(corsCfg.corsOrigins).toEqual(['https://bemas.vercel.app', 'http://localhost:3000']);
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const adminToken = adminLogin.body.token;
+
+    const emptyCoordRes = await request(app)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Warung Koordinat Kosong',
+        category: 'Warung Makan',
+        address: 'Jl. Soekarno Hatta Km 15',
+        lat: '',
+        lng: '',
+        operatingHours: '08:00 - 20:00 WITA',
+        featuredMenu: 'Nasi Campur',
+        priceRange: 'Murah',
+        menuList: [{ name: 'Nasi Campur', price: 15000 }]
+      });
+    expect(emptyCoordRes.status).toBe(400);
+
+    const nullCoordRes = await request(app)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Warung Koordinat Null',
+        category: 'Warung Makan',
+        address: 'Jl. Soekarno Hatta Km 15',
+        lat: null,
+        lng: null,
+        operatingHours: '08:00 - 20:00 WITA',
+        featuredMenu: 'Nasi Campur',
+        priceRange: 'Murah',
+        menuList: [{ name: 'Nasi Campur', price: 15000 }]
+      });
+    expect(nullCoordRes.status).toBe(400);
+
+    const partialLatOk = await request(app)
+      .patch('/api/v1/admin/places/place-salwa')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ lat: -1.1605 });
+    expect(partialLatOk.status).toBe(200);
+    expect(partialLatOk.body.place.lat).toBe(-1.1605);
+
+    const partialLatBad = await request(app)
+      .patch('/api/v1/admin/places/place-salwa')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ lat: 999 });
+    expect(partialLatBad.status).toBe(400);
+
+    const tooLongFav = await request(app)
+      .post('/api/v1/favorites/recipes/toggle')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        recipe: {
+          id: `rec-${'x'.repeat(130)}`,
+          title: 'Resep ID Terlalu Panjang',
+          steps: ['Langkah 1']
+        }
+      });
+    expect(tooLongFav.status).toBe(400);
+
+    const xssCacheSave = await request(app)
+      .post('/api/v1/ai/cache')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        cacheKey: 'recipes:xss-check',
+        ingredientsKey: 'telur',
+        modelUsed: 'gemini-2.5-flash',
+        expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000,
+        recipes: [
+          {
+            id: 'rec-xss-1',
+            title: '<script>alert(1)</script>Telur Dadar Aman',
+            description: '<img src=x onerror=alert(1)>Gurih',
+            imageUrl: 'javascript:alert(1)',
+            steps: ['<b>Kocok</b> telur'],
+            extraDangerousProp: 'should-be-stripped'
+          },
+          {
+            id: 'rec-svg-1',
+            title: 'Resep SVG Ditolak',
+            imageUrl: 'data:image/svg+xml,<svg onload=alert(1)>',
+            steps: ['Masak']
+          }
+        ]
+      });
+    expect(xssCacheSave.status).toBe(201);
+    const xssCacheRead = await request(app).get('/api/v1/ai/cache/recipes:xss-check');
+    expect(xssCacheRead.status).toBe(200);
+    expect(xssCacheRead.body.entry.recipes[0].title).toBe('alert(1)Telur Dadar Aman');
+    expect(xssCacheRead.body.entry.recipes[0].imageUrl).toMatch(/^https:\/\//);
+    expect(xssCacheRead.body.entry.recipes[0].extraDangerousProp).toBeUndefined();
+    expect(xssCacheRead.body.entry.recipes[1].imageUrl).toMatch(/^https:\/\//);
+    expect(xssCacheRead.body.entry.recipes[1].imageUrl).not.toContain('data:image/svg+xml');
+    expect(xssCacheRead.body.entry.expiresAt).toBeLessThanOrEqual(
+      Date.now() + 7 * 24 * 60 * 60 * 1000 + 5000
+    );
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('sandbox domain restriction', { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ messageId: 'brevo-ok-1' }), { status: 201 }));
+
+    const failoverCfg = loadConfig({
+      NODE_ENV: 'test',
+      EMAIL_PROVIDER: 'auto',
+      RESEND_API_KEY: 're_dummy_key',
+      BREVO_API_KEY: 'xkeysib_dummy_key',
+      MAIL_FROM: 'BEMAS Support <no-reply@bemas.id>'
+    });
+    const sender = createDefaultMailSender(failoverCfg);
+    const mailRes = await sender.sendIssueReplyEmail({
+      to: 'giva@student.itk.ac.id',
+      reporterName: 'Giva',
+      reportId: 'rep-1',
+      subject: 'Uji Failover',
+      status: 'Selesai',
+      adminReply: 'Sudah ditangani.'
+    });
+    expect(mailRes.sent).toBe(true);
+    expect(mailRes.provider).toBe('brevo');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    fetchMock.mockRestore();
+  });
+
+  it('BEMAS Pro (F1-F14 + QRIS Sandbox + Admin Pro): onboarding, gating, meal plan, pantry, replan, receipt confirm, & admin toggle', async () => {
+    const userLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'giva@student.itk.ac.id', password: 'Password123!' });
+    expect(userLogin.status).toBe(200);
+    const userToken = userLogin.body.token as string;
+    const authUser = userLogin.body.user as { id: string };
+
+    // Initial Free state
+    const initRes = await request(app)
+      .get('/api/v1/pro/state')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(initRes.status).toBe(200);
+    expect(initRes.body.state.planTier).toBe('free');
+    expect(initRes.body.limits.dailyAiLimit).toBe(5);
+    expect(initRes.body.limits.monthlyPhotoLimit).toBe(0);
+    expect(initRes.body.limits.mealPlanVisibleDays).toBe(1);
+
+    // F1: Onboarding (±1 Menit)
+    const onboardRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 180000,
+        dineOutBudgetIdr: 60000,
+        defaultServings: 2,
+        maxCookMinutes: 20,
+        cookingTools: ['Satu Kompor', 'Wajan / Teflon'],
+        dietaryRestrictions: ['Tanpa Babi/Alkohol'],
+        initialIngredientsText: 'Telur Ayam, Tempe, Bawang Putih'
+      });
+    expect(onboardRes.status).toBe(200);
+    expect(onboardRes.body.state.preferences.onboardingCompleted).toBe(true);
+    expect(onboardRes.body.state.mealPlans.length).toBe(7);
+    const uniqueTitles = new Set(onboardRes.body.state.mealPlans.map((p: { recipe: { title: string } }) => p.recipe.title));
+    expect(uniqueTitles.size).toBe(7);
+    expect(onboardRes.body.state.pantry.length).toBeGreaterThanOrEqual(3);
+
+    // Free gating: Day 2 locked
+    const day2Id = onboardRes.body.state.mealPlans[1].id as string;
+    const lockedRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day2Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'cooked' });
+    expect(lockedRes.status).toBe(403);
+    expect(lockedRes.body.code).toBe('PRO_REQUIRED');
+
+    // F13: Trial 7 hari gratis
+    const trialRes = await request(app)
+      .post('/api/v1/pro/trial/start')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(trialRes.status).toBe(200);
+    expect(trialRes.body.state.planTier).toBe('trial');
+    expect(trialRes.body.limits.dailyAiLimit).toBe(20);
+    expect(trialRes.body.limits.monthlyPhotoLimit).toBe(30);
+    expect(trialRes.body.limits.mealPlanVisibleDays).toBe(7);
+
+    // F2 + F4 + F11: Masak hari pertama -> update laporan estimasi
+    const day1Id = onboardRes.body.state.mealPlans[0].id as string;
+    const cookRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day1Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'cooked' });
+    expect(cookRes.status).toBe(200);
+    expect(cookRes.body.weeklyReport.isEstimate).toBe(true);
+    expect(cookRes.body.weeklyReport.cookedCount).toBe(1);
+
+    // F5: Makan di luar hari kedua -> triggers replan otomatis
+    const dineRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day2Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'dined_out', dineOutCostIdr: 18000, placeName: 'Warung Mas Eko' });
+    expect(dineRes.status).toBe(200);
+    expect(dineRes.body.replanTriggered).toBe(true);
+    expect(dineRes.body.weeklyReport.dinedOutCount).toBe(1);
+
+    // F3: Buy all shopping list -> pantry
+    const buyAllRes = await request(app)
+      .post('/api/v1/pro/shopping-list/toggle')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ mode: 'buy_all' });
+    expect(buyAllRes.status).toBe(200);
+
+    // F4 + F10 + Swap Menu: Pantry adjust otomatis replan hari pending, dan Swap ganti menu 1 hari
+    const day3Before = dineRes.body.state.mealPlans[2] as { id: string; recipe: { title: string } };
+    const swapRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day3Before.id}/swap`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(swapRes.status).toBe(200);
+    expect(swapRes.body.state.mealPlans[2].recipe.title).not.toBe(day3Before.recipe.title);
+
+    const adjustRes = await request(app)
+      .post('/api/v1/pro/pantry/adjust')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ addName: 'Bayam Hijau', quantityLevel: 'full' });
+    expect(adjustRes.status).toBe(200);
+    expect(adjustRes.body.state.pantry.some((p: { name: string }) => p.name.includes('Bayam'))).toBe(true);
+    // Pastikan meal plan pending menyesuaikan stok baru yang ditambahkan (masih 7 hari & bervariasi)
+    const pendingPlansAfter = adjustRes.body.state.mealPlans.filter((p: { status: string }) => p.status === 'pending');
+    expect(pendingPlansAfter.length).toBeGreaterThan(0);
+
+    const syncRes = await request(app)
+      .post('/api/v1/pro/pantry/weekly-sync')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ detectedIngredients: ['Telur Ayam', 'Wortel', 'Tahu Putih'] });
+    expect(syncRes.status).toBe(200);
+    expect(syncRes.body.weeklySyncDue).toBe(false);
+
+    // F7 + F8: Dine-out log & Mode Hari Capek
+    const dineLogRes = await request(app)
+      .post('/api/v1/pro/dine-out/log')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ placeId: 'place-1', placeName: 'Warung Kampus ITK', menuName: 'Nasi Ayam Geprek', estimatedCostIdr: 15000 });
+    expect(dineLogRes.status).toBe(200);
+    expect(dineLogRes.body.tiredMode.fastRecipe).toBeDefined();
+    expect(Array.isArray(dineLogRes.body.tiredMode.affordablePlaces)).toBe(true);
+
+    // F9: Receipt parse -> mandatory confirmation -> confirm into pantry
+    const parseRes = await request(app)
+      .post('/api/v1/pro/receipts/parse')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ mode: 'traditional_market', marketItemsText: 'Ikan Tongkol, Tomat', totalSpentIdr: 25000 });
+    expect(parseRes.status).toBe(200);
+    expect(parseRes.body.requiresConfirmation).toBe(true);
+    expect(parseRes.body.draftItems.length).toBe(2);
+
+    const confirmReceiptRes = await request(app)
+      .post('/api/v1/pro/receipts/confirm')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ items: parseRes.body.draftItems });
+    expect(confirmReceiptRes.status).toBe(200);
+    expect(confirmReceiptRes.body.state.pantry.some((p: { name: string }) => p.name.includes('Ikan Tongkol'))).toBe(true);
+
+    // F6: Reminders preferences (max 2/hari) & test send
+    const remPrefRes = await request(app)
+      .post('/api/v1/pro/reminders/preferences')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ reminderChannels: { webPush: true, email: true, telegram: false } });
+    expect(remPrefRes.status).toBe(200);
+    expect(remPrefRes.body.reminders.length).toBeLessThanOrEqual(2);
+
+    const remTestRes = await request(app)
+      .post('/api/v1/pro/reminders/test')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(remTestRes.status).toBe(200);
+
+    // F13: Checkout QRIS Sandbox (Rp 15.000 & cancel, then Rp 59.000 Semester)
+    const checkout15Res = await request(app)
+      .post('/api/v1/pro/subscriptions/checkout')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ packageId: 'monthly_15k' });
+    expect(checkout15Res.status).toBe(201);
+    expect(checkout15Res.body.transaction.amountIdr).toBe(15000);
+    expect(checkout15Res.body.transaction.method).toBe('QRIS_SANDBOX');
+
+    const prevSandboxFlag = config.enablePaymentSandbox;
+    config.enablePaymentSandbox = false;
+    try {
+      const blockedSandboxRes = await request(app)
+        .post('/api/v1/pro/subscriptions/confirm-sandbox')
+        .set('Authorization', `Bearer ${userToken}`)
+        .send({ transactionId: checkout15Res.body.transaction.id });
+      expect(blockedSandboxRes.status).toBe(403);
+    } finally {
+      config.enablePaymentSandbox = prevSandboxFlag;
+    }
+
+    const [confirmA, confirmB] = await Promise.all([
+      request(app)
+        .post('/api/v1/pro/subscriptions/confirm-sandbox')
+        .set('Authorization', `Bearer ${userToken}`)
+        .send({ transactionId: checkout15Res.body.transaction.id }),
+      request(app)
+        .post('/api/v1/pro/subscriptions/confirm-sandbox')
+        .set('Authorization', `Bearer ${userToken}`)
+        .send({ transactionId: checkout15Res.body.transaction.id })
+    ]);
+    const confirmStatuses = [confirmA.status, confirmB.status].sort((a, b) => a - b);
+    expect(confirmStatuses).toEqual([200, 409]);
+    const confirm15Res = confirmA.status === 200 ? confirmA : confirmB;
+    expect(confirm15Res.body.state.planTier).toBe('pro');
+    expect(confirm15Res.body.state.activePackage).toBe('monthly_15k');
+
+    const repeatConfirmRes = await request(app)
+      .post('/api/v1/pro/subscriptions/confirm-sandbox')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ transactionId: checkout15Res.body.transaction.id });
+    expect(repeatConfirmRes.status).toBe(409);
+
+    const stateAfterConfirm = await request(app)
+      .get('/api/v1/pro/state')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(stateAfterConfirm.body.state.subscriptionEndsAt).toBe(confirm15Res.body.state.subscriptionEndsAt);
+
+    const cancelRes = await request(app)
+      .post('/api/v1/pro/subscriptions/cancel')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.state.planTier).toBe('free');
+    expect(cancelRes.body.state.subscriptionStatus).toBe('cancelled');
+
+    // F14: Admin Pro overview + manual package activation
+    const adminLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'admin@bemas.id', password: 'Password123!' });
+    expect(adminLogin.status).toBe(200);
+    const adminToken = adminLogin.body.token as string;
+
+    const overviewRes = await request(app)
+      .get('/api/v1/admin/pro/overview')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(overviewRes.status).toBe(200);
+    expect(overviewRes.body.totalRevenueIdr).toBe(15000);
+    expect(overviewRes.body.transactions.length).toBe(1);
+
+    const toggleRes = await request(app)
+      .patch(`/api/v1/admin/pro/users/${authUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'activate_semester' });
+    expect(toggleRes.status).toBe(200);
+    expect(toggleRes.body.state.planTier).toBe('pro');
+    expect(toggleRes.body.state.activePackage).toBe('semester_59k');
+  });
+
+  it('Security & Kitchen Regresi: Bayam != Ayam, AI quota & error sanitization, IDOR reports/my, dan replan kadaluwarsa', async () => {
+    // 1. Word-boundary ingredient matching: Bayam tidak cocok dengan Ayam
+    expect(ingredientsMatch('Bayam', 'Ayam')).toBe(false);
+    expect(ingredientsMatch('Bayam Hijau', 'ayam')).toBe(false);
+    expect(ingredientsMatch('Telur Ayam', 'ayam')).toBe(true);
+
+    const baseState = createInitialProState('usr-test-match');
+    baseState.pantry = [
+      {
+        id: 'pan-bayam',
+        name: 'Bayam',
+        quantityLevel: 'full',
+        estimatedExpiryAt: Date.now() + 3 * 24 * 60 * 60 * 1000,
+        source: 'manual',
+        updatedAt: new Date().toISOString()
+      }
+    ];
+    const ayamRecipePlan = {
+      ...baseState.mealPlans[0],
+      id: 'plan-ayam-check',
+      status: 'pending' as const,
+      recipe: {
+        ...baseState.mealPlans[0].recipe,
+        id: 'pro-cat-ayam-kecap-1',
+        title: 'Ayam Tumis Bawang Kecap',
+        matchedIngredients: ['ayam', 'bawang putih'],
+        additionalIngredients: ['kecap manis']
+      }
+    };
+    const shoppingFromBayam = recomputeShoppingList([ayamRecipePlan], baseState.pantry, []);
+    expect(shoppingFromBayam.some(item => item.name.toLowerCase() === 'ayam')).toBe(true);
+
+    // 2. Meal plan yang seluruhnya sudah lewat tanggal hari ini diregenerasi oleh reconcileProStateOnLoad
+    const staleState = createInitialProState('usr-stale');
+    staleState.preferences.lastActiveDate = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    staleState.mealPlans = staleState.mealPlans.map((p, i) => ({
+      ...p,
+      date: new Date(Date.now() - (i + 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    }));
+    const reconciled = reconcileProStateOnLoad(staleState);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    expect(reconciled.mealPlans.some(p => p.date >= todayIso)).toBe(true);
+    const replanned = replanUpcomingDays(reconciled, todayIso);
+    expect(replanned.every(p => p.date >= todayIso)).toBe(true);
+    expect(replanned.length).toBeLessThanOrEqual(7);
+
+    // 3. GET /api/v1/reports/my tidak membocorkan laporan anonim berdasarkan kecocokan email saja (IDOR)
+    await request(app).post('/api/v1/reports').send({
+      name: 'Anonim Spoof',
+      email: 'giva@student.itk.ac.id',
+      category: 'Bug / Error Aplikasi',
+      subject: 'Laporan Anonim Email Sama',
+      description: 'Laporan ini dikirim tanpa autentikasi dengan email user lain.'
+    });
+    const givaLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const givaToken = givaLogin.body.token as string;
+    const myReportsRes = await request(app)
+      .get('/api/v1/reports/my')
+      .set('Authorization', `Bearer ${givaToken}`);
+    expect(myReportsRes.status).toBe(200);
+    expect(
+      myReportsRes.body.reports.some((r: { subject: string }) => r.subject === 'Laporan Anonim Email Sama')
+    ).toBe(false);
+
+    // 4. AI Proxy quota enforcement (5/hari untuk Free) & sanitasi error upstream
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('<html><body>Secret stack trace</body></html>', { status: 502 }))
+      .mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }), { status: 200 })
+      );
+    try {
+      const sanitizedErrRes = await request(app)
+        .post('/api/v1/ai/generate')
+        .set('Authorization', `Bearer ${givaToken}`)
+        .set('x-goog-api-key', 'AIzaSyTestHeaderKey')
+        .send({ model: 'gemini-2.5-flash', contents: [{ parts: [{ text: 'Halo' }] }] });
+      expect(sanitizedErrRes.status).toBe(502);
+      expect(sanitizedErrRes.body.success).toBe(false);
+      expect(JSON.stringify(sanitizedErrRes.body)).not.toContain('Secret stack trace');
+
+      for (let i = 0; i < 5; i++) {
+        const okAiRes = await request(app)
+          .post('/api/v1/ai/generate')
+          .set('Authorization', `Bearer ${givaToken}`)
+          .set('x-goog-api-key', 'AIzaSyTestHeaderKey')
+          .send({ model: 'gemini-2.5-flash', contents: [{ parts: [{ text: `Resep ${i}` }] }] });
+        expect(okAiRes.status).toBe(200);
+      }
+
+      const quotaExceededRes = await request(app)
+        .post('/api/v1/ai/generate')
+        .set('Authorization', `Bearer ${givaToken}`)
+        .set('x-goog-api-key', 'AIzaSyTestHeaderKey')
+        .send({ model: 'gemini-2.5-flash', contents: [{ parts: [{ text: 'Resep ke-6' }] }] });
+      expect(quotaExceededRes.status).toBe(429);
+      expect(quotaExceededRes.body.code).toBe('AI_QUOTA_EXCEEDED');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('Workstream 1 Fixes: JWT revocation setelah ubah sandi, ?lat=&lng= kosong bukan (0,0), idempotensi cooked/dined_out, dineOutCostIdr=0, & reminder hardening', async () => {
+    // 1. TRUST_PROXY parsing
+    expect(loadConfig({ NODE_ENV: 'test' }).trustProxy).toBe(1);
+    expect(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: 'true' }).trustProxy).toBe(true);
+    expect(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: 'false' }).trustProxy).toBe(false);
+    expect(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: '0' }).trustProxy).toBe(0);
+    expect(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: '2' }).trustProxy).toBe(2);
+
+    // 2. Password change revokes old JWT while new login token works
+    const loginRes = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(loginRes.status).toBe(200);
+    const oldToken = loginRes.body.token as string;
+
+    const preChangeMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(preChangeMe.status).toBe(200);
+
+    const changePassRes = await request(app)
+      .patch('/api/v1/auth/password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .send({ currentPassword: 'Password123!', newPassword: 'PasswordBaru77!' });
+    expect(changePassRes.status).toBe(200);
+
+    const revokedMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(revokedMe.status).toBe(401);
+
+    const revokedFav = await request(app)
+      .get('/api/v1/favorites/recipes')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(revokedFav.status).toBe(401);
+
+    const newLoginRes = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'PasswordBaru77!'
+    });
+    expect(newLoginRes.status).toBe(200);
+    const newToken = newLoginRes.body.token as string;
+
+    const newMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${newToken}`);
+    expect(newMe.status).toBe(200);
+
+    const newFav = await request(app)
+      .get('/api/v1/favorites/recipes')
+      .set('Authorization', `Bearer ${newToken}`);
+    expect(newFav.status).toBe(200);
+
+    // 3. Empty ?lat=&lng= query strings do NOT return (0, 0) distances
+    const emptyQueryPlaces = await request(app).get('/api/v1/places?lat=&lng=');
+    expect(emptyQueryPlaces.status).toBe(200);
+    expect(emptyQueryPlaces.body.places.length).toBeGreaterThan(0);
+    expect(
+      emptyQueryPlaces.body.places.every((p: { distanceKm?: number }) => p.distanceKm === undefined)
+    ).toBe(true);
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const emptyOsmCoords = await request(app)
+      .get('/api/v1/admin/osm/nearby?lat=&lng=')
+      .set('Authorization', `Bearer ${adminLogin.body.token}`);
+    expect(emptyOsmCoords.status).toBe(400);
+
+    // 4. Reminder gating (403 on free), telegramChatId preservation, & honest email dispatch status
+    const freeRemTest = await request(app)
+      .post('/api/v1/pro/reminders/test')
+      .set('Authorization', `Bearer ${newToken}`);
+    expect(freeRemTest.status).toBe(403);
+
+    const trialRes = await request(app)
+      .post('/api/v1/pro/trial/start')
+      .set('Authorization', `Bearer ${newToken}`);
+    expect(trialRes.status).toBe(200);
+
+    const setChatRes = await request(app)
+      .put('/api/v1/pro/reminders/preferences')
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ reminderChannels: { webPush: true, email: true, telegram: true, telegramChatId: '123456789' } });
+    expect(setChatRes.status).toBe(200);
+    expect(setChatRes.body.reminderChannels.telegramChatId).toBe('123456789');
+
+    const keepChatRes = await request(app)
+      .put('/api/v1/pro/reminders/preferences')
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ reminderChannels: { webPush: false, email: true, telegram: true } });
+    expect(keepChatRes.status).toBe(200);
+    expect(keepChatRes.body.reminderChannels.telegramChatId).toBe('123456789');
+
+    const okRemTest = await request(app)
+      .post('/api/v1/pro/reminders/test')
+      .set('Authorization', `Bearer ${newToken}`);
+    expect(okRemTest.status).toBe(200);
+    expect(okRemTest.body.dispatched.email).toBe(true);
+    expect(sentEmails.some(e => e.kind === 'reminder')).toBe(true);
+
+    // Honest email dispatch failure check
+    const failingStore = await InMemoryDataStore.createSeeded('Password123!');
+    const failingMailApp = createApp(failingStore, {
+      enableRateLimit: false,
+      mailSender: {
+        async sendPasswordResetEmail() {
+          return { sent: false, provider: 'log' };
+        },
+        async sendIssueReplyEmail() {
+          return { sent: false, provider: 'log' };
+        },
+        async sendKitchenReminderEmail() {
+          return { sent: false, provider: 'log', error: 'No provider' };
+        }
+      }
+    });
+    const fLogin = await request(failingMailApp).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    await request(failingMailApp)
+      .post('/api/v1/pro/trial/start')
+      .set('Authorization', `Bearer ${fLogin.body.token}`);
+    const honestFailRes = await request(failingMailApp)
+      .post('/api/v1/pro/reminders/test')
+      .set('Authorization', `Bearer ${fLogin.body.token}`);
+    expect(honestFailRes.status).toBe(200);
+    expect(honestFailRes.body.dispatched.email).toBe(false);
+
+    // 5. Idempotent cooked & dined_out actions + dineOutCostIdr=0 preservation
+    const onboardRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({
+        weeklyBudgetIdr: 200000,
+        dineOutBudgetIdr: 50000,
+        defaultServings: 1,
+        maxCookMinutes: 25,
+        cookingTools: ['Satu Kompor', 'Wajan / Teflon'],
+        initialIngredientsText: 'Telur Ayam, Tahu Putih, Bayam'
+      });
+    expect(onboardRes.status).toBe(200);
+    const day1Id = onboardRes.body.state.mealPlans[0].id as string;
+    const day2Id = onboardRes.body.state.mealPlans[1].id as string;
+
+    const firstCook = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day1Id}/action`)
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ action: 'cooked' });
+    expect(firstCook.status).toBe(200);
+    const pantryAfterFirstCook = firstCook.body.state.pantry;
+
+    const secondCook = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day1Id}/action`)
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ action: 'cooked' });
+    expect(secondCook.status).toBe(200);
+    expect(secondCook.body.replanTriggered).toBe(false);
+    expect(secondCook.body.weeklyReport.cookedCount).toBe(1);
+    expect(secondCook.body.state.pantry).toEqual(pantryAfterFirstCook);
+
+    const firstDineZero = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day2Id}/action`)
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ action: 'dined_out', dineOutCostIdr: 0, placeName: 'Traktiran' });
+    expect(firstDineZero.status).toBe(200);
+    expect(firstDineZero.body.state.dineOutLogs).toHaveLength(1);
+    expect(firstDineZero.body.state.dineOutLogs[0].estimatedCostIdr).toBe(0);
+    expect(firstDineZero.body.weeklyReport.estimatedDineOutSpendIdr).toBe(0);
+
+    const secondDineZero = await request(app)
+      .post(`/api/v1/pro/meal-plans/${day2Id}/action`)
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ action: 'dined_out', dineOutCostIdr: 0, placeName: 'Traktiran' });
+    expect(secondDineZero.status).toBe(200);
+    expect(secondDineZero.body.replanTriggered).toBe(false);
+    expect(secondDineZero.body.state.dineOutLogs).toHaveLength(1);
+    expect(secondDineZero.body.weeklyReport.dinedOutCount).toBe(1);
+
+    const zeroDineLogRes = await request(app)
+      .post('/api/v1/pro/dine-out/log')
+      .set('Authorization', `Bearer ${newToken}`)
+      .send({ placeId: 'place-salwa', placeName: 'Salwa', menuName: 'Gratis', estimatedCostIdr: 0 });
+    expect(zeroDineLogRes.status).toBe(200);
+    expect(zeroDineLogRes.body.state.dineOutLogs[0].estimatedCostIdr).toBe(0);
+
+    // 6. WITA dates, 7-day dineOutLogs filter, & market receipt >12 items total accuracy
+    const utcLateMs = Date.parse('2026-05-31T17:30:00.000Z'); // 2026-06-01 01:30 WITA
+    expect(getTodayIsoDate(utcLateMs)).toBe('2026-06-01');
+    expect(getMonthKey(utcLateMs)).toBe('2026-06');
+
+    const marketDrafts = parseReceiptTextOrMarketPhoto({
+      mode: 'traditional_market',
+      marketItemsText: Array.from({ length: 15 }, (_, i) => `Bahan ${i + 1}`).join(', '),
+      totalSpentIdr: 50000
+    });
+    expect(marketDrafts).toHaveLength(12);
+    const totalDraftSum = marketDrafts.reduce((sum, item) => sum + item.priceIdr, 0);
+    expect(totalDraftSum).toBe(50000);
+
+    const reportState = createInitialProState('usr-wita-report', utcLateMs);
+    reportState.dineOutLogs = [
+      {
+        id: 'log-in-window',
+        placeId: 'p1',
+        placeName: 'Warung Dekat',
+        menuName: 'Soto',
+        estimatedCostIdr: 15000,
+        loggedAt: new Date(utcLateMs).toISOString()
+      },
+      {
+        id: 'log-too-old',
+        placeId: 'p2',
+        placeName: 'Warung Lama',
+        menuName: 'Bakso',
+        estimatedCostIdr: 25000,
+        loggedAt: new Date(utcLateMs - 8 * 24 * 60 * 60 * 1000).toISOString()
+      }
+    ];
+    const weekly = computeWeeklyReport(reportState, utcLateMs);
+    expect(weekly.estimatedDineOutSpendIdr).toBe(15000);
+    expect(weekly.dinedOutCount).toBe(1);
+  });
+});
