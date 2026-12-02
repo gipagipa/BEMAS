@@ -1,11 +1,87 @@
 services:
+  bemas-mysql:
+    image: mysql:8.0
+    container_name: bemas-mysql-db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-bemas_db}
+      MYSQL_USER: ${DB_USER:-bemas_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-bemas_password}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-bemas_root_password}
+    ports:
+      - "127.0.0.1:3307:3306"
+    volumes:
+      - bemas_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  bemas-api:
+    build:
+      context: ./bemas-api
+      dockerfile: Dockerfile
+    container_name: bemas-api-app
+    restart: unless-stopped
+    depends_on:
+      bemas-mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:3000}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in root .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      DB_HOST: bemas-mysql
+      DB_PORT: 3306
+      DB_USER: ${DB_USER:-bemas_user}
+      DB_PASSWORD: ${DB_PASSWORD:-bemas_password}
+      DB_NAME: ${DB_NAME:-bemas_db}
+      DB_SSL: "false"
+      AUTO_MIGRATE: "true"
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      ENABLE_PAYMENT_SANDBOX: ${ENABLE_PAYMENT_SANDBOX:-true}
+      DEFAULT_DEMO_PASSWORD: ${DEFAULT_DEMO_PASSWORD:-Password123!}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AI_RATE_LIMIT_PER_MIN: ${AI_RATE_LIMIT_PER_MIN:-20}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-auto}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: ${MAIL_FROM:-BEMAS Support <no-reply@bemas.local>}
+    ports:
+      - "127.0.0.1:4000:4000"
+
   bemas-web:
     build:
       context: ./bemas-web
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_ENABLE_DEMO_LOGIN: ${VITE_ENABLE_DEMO_LOGIN:-true}
     container_name: bemas-web-app
     restart: unless-stopped
+    depends_on:
+      bemas-api:
+        condition: service_healthy
     ports:
-      - "3000:80"
-    environment:
-      - NODE_ENV=production
+      - "127.0.0.1:3000:80"
+
+  bemas-mailpit:
+    image: axllent/mailpit:latest
+    container_name: bemas-mailpit-dev
+    profiles: ["dev"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+
+volumes:
+  bemas_mysql_data:
