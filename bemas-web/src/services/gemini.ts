@@ -670,6 +670,138 @@ export function getRecipeCacheKey(
   return `recipes:v3:${normalized.join(',')}${prefPart}`;
 }
 
+interface MajorIngredientGroup {
+  key: string;
+  keywords: string[];
+}
+
+const MAJOR_INGREDIENT_GROUPS: ReadonlyArray<MajorIngredientGroup> = [
+  { key: 'ayam', keywords: ['ayam'] },
+  { key: 'daging', keywords: ['daging', 'sapi', 'kambing', 'kornet', 'sosis', 'bakso'] },
+  {
+    key: 'ikan',
+    keywords: ['ikan', 'teri', 'tongkol', 'tuna', 'lele', 'gurame', 'bandeng', 'cakalang', 'kembung', 'patin', 'salmon']
+  },
+  { key: 'udang', keywords: ['udang'] },
+  { key: 'cumi', keywords: ['cumi'] },
+  { key: 'telur', keywords: ['telur', 'telor'] },
+  { key: 'tahu', keywords: ['tahu'] },
+  { key: 'tempe', keywords: ['tempe'] },
+  { key: 'wortel', keywords: ['wortel'] },
+  { key: 'jagung', keywords: ['jagung'] },
+  { key: 'kentang', keywords: ['kentang'] },
+  { key: 'buncis', keywords: ['buncis'] },
+  { key: 'kangkung', keywords: ['kangkung'] },
+  { key: 'bayam', keywords: ['bayam'] },
+  { key: 'sawi', keywords: ['sawi', 'pakcoy'] },
+  { key: 'kol', keywords: ['kol', 'kubis'] },
+  { key: 'nasi', keywords: ['nasi'] },
+  { key: 'mie', keywords: ['mie', 'bihun', 'kwetiau'] }
+];
+
+function textMatchesMajorGroup(text: string, group: MajorIngredientGroup): boolean {
+  let normalized = text.toLowerCase();
+  if (group.key === 'ayam') {
+    normalized = normalized.replace(/\b(?:kaldu|bumbu|rasa|penyedap|telur|telor)\s+ayam\b/g, ' ');
+  }
+  if (group.key === 'jagung') {
+    normalized = normalized.replace(/\btepung\s+jagung\b/g, ' ');
+  }
+  return group.keywords.some(kw => hasKeywordWord(normalized, kw));
+}
+
+function getRequestedMajorGroupKeys(validIngredients: string[]): Set<string> {
+  const keys = new Set<string>();
+  for (const group of MAJOR_INGREDIENT_GROUPS) {
+    if (validIngredients.some(ing => textMatchesMajorGroup(ing, group))) {
+      keys.add(group.key);
+    }
+  }
+  return keys;
+}
+
+function containsUnrequestedMajorIngredient(text: string, requestedGroupKeys: Set<string>): boolean {
+  return MAJOR_INGREDIENT_GROUPS.some(
+    group => !requestedGroupKeys.has(group.key) && textMatchesMajorGroup(text, group)
+  );
+}
+
+const BASIC_PANTRY_STAPLE_TOKENS = new Set([
+  'air',
+  'air matang',
+  'garam',
+  'gula',
+  'gula pasir',
+  'merica',
+  'merica halus',
+  'merica bubuk',
+  'lada',
+  'lada bubuk',
+  'lada hitam',
+  'minyak',
+  'minyak goreng',
+  'secukupnya'
+]);
+
+export function isBasicPantryStaple(item: string): boolean {
+  const normalized = sanitizeText(String(item ?? ''))
+    .toLowerCase()
+    .replace(/[()]/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  const parts = normalized
+    .split(/\s*(?:&|,|\/|\bdan\b|\batau\b)\s*/i)
+    .map(p => p.trim())
+    .filter(Boolean);
+  return parts.length > 0 && parts.every(part => BASIC_PANTRY_STAPLE_TOKENS.has(part));
+}
+
+function isIngredientRequestedByUser(item: string, validIngredients: string[]): boolean {
+  const lowerItem = sanitizeText(String(item ?? '')).toLowerCase();
+  if (!lowerItem) return false;
+  return validIngredients.some(raw => {
+    const req = raw.trim().toLowerCase();
+    if (!req) return false;
+    return hasKeywordWord(lowerItem, req) || hasKeywordWord(req, lowerItem);
+  });
+}
+
+export function sanitizeAdditionalIngredients(
+  additionalIngredients: string[],
+  validIngredients: string[]
+): string[] {
+  const requestedKeys = getRequestedMajorGroupKeys(validIngredients);
+  return additionalIngredients
+    .map(item => sanitizeText(String(item ?? '')))
+    .filter(
+      item =>
+        Boolean(item) &&
+        !containsUnrequestedMajorIngredient(item, requestedKeys) &&
+        (isBasicPantryStaple(item) || isIngredientRequestedByUser(item, validIngredients))
+    );
+}
+
+export function recipeRequiresUnrequestedMajorIngredient(
+  recipe: Pick<Recipe, 'title' | 'matchedIngredients' | 'detailedIngredients'>,
+  validIngredients: string[]
+): boolean {
+  const requestedKeys = getRequestedMajorGroupKeys(validIngredients);
+  if (containsUnrequestedMajorIngredient(recipe.title || '', requestedKeys)) {
+    return true;
+  }
+  const matched = Array.isArray(recipe.matchedIngredients) ? recipe.matchedIngredients : [];
+  if (matched.some(ing => containsUnrequestedMajorIngredient(String(ing ?? ''), requestedKeys))) {
+    return true;
+  }
+  const detailedMain = Array.isArray(recipe.detailedIngredients)
+    ? recipe.detailedIngredients.filter(item => item && item.isMain !== false)
+    : [];
+  if (detailedMain.some(item => containsUnrequestedMajorIngredient(String(item.name ?? ''), requestedKeys))) {
+    return true;
+  }
+  return false;
+}
+
 function isValidCachedRecipe(r: unknown): r is Recipe {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
   const rec = r as Partial<Recipe>;
@@ -1207,14 +1339,19 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
      "reason": "Penjelasan sopan dalam bahasa Indonesia bahwa bahan tersebut bukan bahan makanan yang dapat diolah (sebutkan nama bahannya secara spesifik)."
    }
 
-3. JIKA DAN HANYA JIKA seluruh bahan adalah bahan makanan yang sah dan aman dikonsumsi, kembalikan array of objects resep masakan Indonesia dengan skema:
+3. JIKA DAN HANYA JIKA seluruh bahan adalah bahan makanan yang sah dan aman dikonsumsi, ikuti ATURAN KETAT BAHAN UTAMA berikut sebelum menyusun resep:
+   - Setiap resep WAJIB dapat dimasak HANYA dengan bahan yang benar-benar diinput pengguna (${validIngredients.join(', ')}).
+   - Kolom "additionalIngredients" HANYA boleh berisi bumbu dasar paling minimal jika benar-benar diperlukan untuk memasak: garam, gula, merica/lada, minyak goreng, air. JANGAN masukkan bawang merah, bawang putih, cabai, kecap, saus tiram, tepung, daun bawang, seledri, santan, atau kaldu jika tidak ada di daftar input pengguna!
+   - Di dalam "steps", JANGAN mewajibkan pengguna memakai bahan apa pun di luar daftar input pengguna (${validIngredients.join(', ')}) dan bumbu dasar minimal di atas.
+   - DILARANG KERAS menambahkan atau mengarang protein, karbohidrat, maupun sayuran utama yang tidak diminta pengguna (seperti ayam, daging, sapi, ikan, udang, cumi, telur, tahu, tempe, wortel, jagung, kentang, buncis, kangkung, bayam, sawi, kol, nasi, mie) kecuali bahan tersebut ada di daftar bahan pengguna!
+   Kembalikan array of objects resep masakan Indonesia dengan skema:
 [
   {
     "id": "rec-ai-1",
     "title": "Nama Resep Masakan",
     "description": "Deskripsi singkat menggugah selera 1-2 kalimat.",
     "matchedIngredients": ["bahan1", "bahan2"],
-    "additionalIngredients": ["bahan pelengkap yang umum ada di rumah"],
+    "additionalIngredients": ["bumbu dapur umum saja"],
     "prepTime": "15 Menit",
     "difficulty": "Mudah",
     "servings": 2,
@@ -1297,8 +1434,31 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
         cachedWorkingModel = targetModel;
         console.info(`[BEMAS AI Recipe] ✅ Berhasil menghasilkan resep dari Google Gemini (${targetModel})!`);
 
-        const normalizedRecipes: Recipe[] = validRawRecipes.map((r, i) =>
-          ensureRecipeDetails({
+        const requestedMajorKeys = getRequestedMajorGroupKeys(validIngredients);
+        const normalizedRecipes: Recipe[] = validRawRecipes.map((r, i) => {
+          const cleanMatched =
+            Array.isArray(r.matchedIngredients) && r.matchedIngredients.length > 0
+              ? r.matchedIngredients.map(m => sanitizeText(String(m))).filter(Boolean)
+              : validIngredients;
+          const cleanAdditional = Array.isArray(r.additionalIngredients)
+            ? sanitizeAdditionalIngredients(
+                r.additionalIngredients.map(a => String(a ?? '')),
+                validIngredients
+              )
+            : [];
+          const cleanDetailed = Array.isArray(r.detailedIngredients)
+            ? r.detailedIngredients.filter(item => {
+                if (!item || typeof item !== 'object') return false;
+                if (item.isMain !== false) return true;
+                const itemName = String(item.name ?? '');
+                return (
+                  !containsUnrequestedMajorIngredient(itemName, requestedMajorKeys) &&
+                  (isBasicPantryStaple(itemName) || isIngredientRequestedByUser(itemName, validIngredients))
+                );
+              })
+            : undefined;
+
+          return ensureRecipeDetails({
             ...r,
             id: `rec-ai-${toTitleCase(validIngredients.slice(0, 3).join('-')).toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'custom'}-${i}`,
             title: sanitizeText(typeof r.title === 'string' && r.title.trim() ? r.title : `Olahan ${validIngredients[0]}`),
@@ -1310,13 +1470,9 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
             prepTime: sanitizeText(typeof r.prepTime === 'string' && r.prepTime.trim() ? r.prepTime : '15 Menit'),
             difficulty: r.difficulty === 'Sulit' || r.difficulty === 'Sedang' ? r.difficulty : 'Mudah',
             servings: typeof r.servings === 'number' && Number.isFinite(r.servings) && r.servings > 0 ? Math.round(r.servings) : 2,
-            matchedIngredients:
-              Array.isArray(r.matchedIngredients) && r.matchedIngredients.length > 0
-                ? r.matchedIngredients.map(m => sanitizeText(String(m))).filter(Boolean)
-                : validIngredients,
-            additionalIngredients: Array.isArray(r.additionalIngredients)
-              ? r.additionalIngredients.map(a => sanitizeText(String(a))).filter(Boolean)
-              : [],
+            matchedIngredients: cleanMatched,
+            additionalIngredients: cleanAdditional,
+            ...(cleanDetailed && cleanDetailed.length > 0 ? { detailedIngredients: cleanDetailed } : {}),
             steps:
               Array.isArray(r.steps) && r.steps.length > 0
                 ? r.steps.map(s => sanitizeText(String(s))).filter(Boolean)
@@ -1325,11 +1481,19 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
             source: 'AI-Generated' as const,
             engineName: 'Google Gemini Flash',
             imageUrl: sanitizeImageUrl(r.imageUrl)
-          })
-        );
+          });
+        });
 
-        saveCachedRecipes(cacheKey, normalizedRecipes);
-        return normalizedRecipes;
+        const strictlyValidRecipes = normalizedRecipes.filter(
+          recipe => !recipeRequiresUnrequestedMajorIngredient(recipe, validIngredients)
+        );
+        const finalAiRecipes =
+          strictlyValidRecipes.length > 0
+            ? strictlyValidRecipes
+            : generateDynamicRecipes(validIngredients, preferences).map(ensureRecipeDetails);
+
+        saveCachedRecipes(cacheKey, finalAiRecipes);
+        return finalAiRecipes;
       } catch (err) {
         if (err instanceof CulinaryGuardrailError) {
           // Re-throw langsung ke antarmuka pengguna tanpa mencoba model lain atau fallback lokal
@@ -1364,6 +1528,39 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
  */
 export function generateDynamicRecipes(
   validIngredients: string[],
+  preferences?: { maxTime?: string; difficulty?: string }
+): Recipe[] {
+  const rawRecipes = buildDynamicRecipes(validIngredients, preferences);
+  return rawRecipes.map(recipe => {
+    const cleanAdditional = sanitizeAdditionalIngredients(
+      recipe.additionalIngredients || [],
+      validIngredients
+    );
+    const stepsText = (recipe.steps || []).join(' ').toLowerCase();
+    const missingRequested = validIngredients.filter(ing => {
+      const lowerIng = ing.trim().toLowerCase();
+      return lowerIng && !hasKeywordWord(stepsText, lowerIng);
+    });
+    const finalSteps =
+      missingRequested.length > 0 && recipe.steps.length > 1
+        ? [
+            ...recipe.steps.slice(0, -1),
+            `Masukkan ${missingRequested.join(' dan ')} sesuai takaran, aduk rata dan masak hingga matang sempurna.`,
+            recipe.steps[recipe.steps.length - 1]
+          ]
+        : recipe.steps;
+
+    return {
+      ...recipe,
+      matchedIngredients: validIngredients,
+      additionalIngredients: cleanAdditional,
+      steps: finalSteps
+    };
+  });
+}
+
+function buildDynamicRecipes(
+  validIngredients: string[],
   _preferences?: { maxTime?: string; difficulty?: string }
 ): Recipe[] {
   const lowerIngredients = validIngredients.map(i => i.toLowerCase().trim());
@@ -1397,6 +1594,10 @@ export function generateDynamicRecipes(
   const hasMie = lowerIngredients.some(i =>
     ['mie', 'bihun', 'kwetiau'].some(kw => hasKeywordWord(i, kw))
   );
+  const hasJagung = lowerIngredients.some(i => hasKeywordWord(i, 'jagung'));
+  const hasWortel = lowerIngredients.some(i => hasKeywordWord(i, 'wortel'));
+  const hasTomat = lowerIngredients.some(i => hasKeywordWord(i, 'tomat'));
+  const hasKacang = lowerIngredients.some(i => hasKeywordWord(i, 'kacang'));
 
   const comboSlug = lowerIngredients
     .slice(0, 3)
@@ -1558,16 +1759,26 @@ export function generateDynamicRecipes(
       },
       {
         id: `rec-ayam-2-${comboSlug}`,
-        title: 'Sup Ayam Jagung Bening Segar',
-        description:
-          'Kuah kaldu ayam bening yang gurih alami berpadu dengan pipilan jagung manis dan sayuran segar penambah stamina.',
+        title: hasJagung
+          ? 'Sup Ayam Jagung Bening Segar'
+          : hasWortel
+          ? 'Sup Ayam Wortel Bening Segar'
+          : 'Sup Ayam Bening Jahe Aromatik',
+        description: hasJagung || hasWortel
+          ? `Kuah kaldu ayam bening yang gurih alami berpadu dengan ${[
+              hasJagung ? 'jagung manis' : '',
+              hasWortel ? 'wortel segar' : ''
+            ]
+              .filter(Boolean)
+              .join(' dan ')} penambah stamina.`
+          : 'Kuah kaldu ayam bening yang gurih hangat berpadu dengan bawang putih geprek dan aroma jahe segar penambah stamina.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
-          'Jagung Manis Pipil',
-          'Wortel Segar',
           'Daun Bawang & Seledri',
           'Bawang Putih Geprek',
+          'Jahe Memar',
           'Kaldu Ayam',
+          'Garam & Merica',
           'Bawang Goreng'
         ],
         prepTime: '20 Menit',
@@ -1579,10 +1790,17 @@ export function generateDynamicRecipes(
         imageUrl:
           'https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=1000&q=80',
         steps: [
-          'Rebus potongan ayam dalam 800ml air bersama 2 siung bawang putih geprek dan jahe hingga mendidih dan harum.',
+          'Rebus potongan ayam dalam 800ml air bersama 2 siung bawang putih geprek dan jahe memar hingga mendidih dan harum.',
           'Buang buih kotoran yang mengapung di permukaan kuah agar kaldu tetap bening jernih.',
-          'Masukkan pipilan jagung manis dan irisan wortel segar, masak dengan api sedang hingga mulai empuk.',
-          'Bumbui dengan garam, merica bubuk, dan kaldu jamur secukupnya.',
+          hasJagung || hasWortel
+            ? `Masukkan ${[
+                hasJagung ? 'pipilan jagung manis' : '',
+                hasWortel ? 'irisan wortel segar' : ''
+              ]
+                .filter(Boolean)
+                .join(' dan ')}, masak dengan api sedang hingga matang empuk.`
+            : 'Kecilkan api dan masak perlahan selama 10 menit hingga daging ayam empuk dan kaldunya gurih.',
+          'Bumbui dengan garam, merica bubuk, dan kaldu secukupnya.',
           'Menjelang diangkat, masukkan irisan daun bawang dan seledri cincang.',
           'Tuang ke mangkuk saji hangat, taburi bawang goreng renyah di atasnya.'
         ],
@@ -1671,16 +1889,19 @@ export function generateDynamicRecipes(
       },
       {
         id: `rec-kangkung-2-${comboSlug}`,
-        title: 'Plecing Kangkung Sambal Tomat Terasi',
-        description:
-          'Kangkung rebus lembut disajikan segar dengan siraman sambal tomat terasi khas Nusantara yang pedas asam menyegarkan.',
+        title: hasTomat
+          ? 'Plecing Kangkung Sambal Tomat Terasi'
+          : 'Plecing Kangkung Sambal Terasi Limau',
+        description: hasTomat
+          ? 'Kangkung rebus lembut disajikan segar dengan siraman sambal tomat terasi khas Nusantara yang pedas asam menyegarkan.'
+          : 'Kangkung rebus lembut berpadu sambal terasi bakar cabai rawit dan perasan jeruk limau yang pedas segar.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
-          'Tomat Segar',
           'Cabai Rawit',
           'Terasi Bakar',
+          'Bawang Putih & Merah',
           'Jeruk Limau',
-          'Kacang Tanah Goreng'
+          'Garam & Gula'
         ],
         prepTime: '15 Menit',
         difficulty: 'Mudah',
@@ -1693,10 +1914,14 @@ export function generateDynamicRecipes(
         steps: [
           'Didihkan air dengan sedikit garam, rebus kangkung selama 1-2 menit hingga matang empuk.',
           'Angkat kangkung dan rendam sebentar dalam air es/dingin agar warnanya tetap hijau cerah, lalu peras perlahan dan tata di piring.',
-          'Rebus cabai rawit dan tomat sebentar, lalu ulek halus bersama terasi bakar, garam, dan sedikit gula.',
-          'Beri perasan jeruk limau segar ke dalam sambal tomat terasi.',
+          hasTomat
+            ? 'Rebus cabai rawit dan tomat sebentar, lalu ulek halus bersama terasi bakar, bawang putih, garam, dan sedikit gula.'
+            : 'Ulek cabai rawit, bawang putih, bawang merah, dan terasi bakar bersama garam serta sedikit gula pasir.',
+          'Beri perasan jeruk limau segar ke dalam sambal terasi lalu aduk rata.',
           'Siramkan sambal di atas tumpukan kangkung rebus.',
-          'Taburi kacang tanah goreng renyah di atasnya sebelum disajikan.'
+          hasKacang
+            ? 'Taburi kacang goreng renyah di atasnya sebelum disajikan.'
+            : 'Sajikan segera selagi segar bersama nasi hangat.'
         ],
         tips: 'Merendam kangkung sebentar di air es menghentikan proses pematangan sehingga teksturnya tetap kenyal dan tidak lembek.',
         source: 'AI-Generated',
@@ -1767,31 +1992,42 @@ export function generateDynamicRecipes(
       {
         id: `rec-carbo-1-${comboSlug}`,
         title: isMieOnly
-          ? 'Mie Goreng Jawa Spesial Rumahan'
-          : 'Nasi Goreng Kampung Spesial Telur',
+          ? hasTelur
+            ? 'Mie Goreng Jawa Spesial Telur'
+            : 'Mie Goreng Jawa Bumbu Gurih'
+          : hasTelur
+          ? 'Nasi Goreng Kampung Spesial Telur'
+          : 'Nasi Goreng Kampung Bumbu Bawang',
         description: isMieOnly
-          ? 'Mie kenyal berpadu dengan sayuran renyah, orak-arik telur, dan racikan bumbu manis gurih khas Jawa.'
-          : 'Nasi goreng harum beraroma bawang dan cabai rawit berbalut kecap manis gurih, sajian legendaris praktis penghangat suasana.',
+          ? hasTelur
+            ? 'Mie kenyal berpadu dengan orak-arik telur gurih dan racikan bumbu manis pedas khas Jawa.'
+            : 'Mie kenyal berpadu dengan tumisan bawang harum, cabai rawit, dan racikan kecap manis gurih khas Jawa.'
+          : hasTelur
+          ? 'Nasi goreng harum beraroma bawang, telur orak-arik, dan cabai rawit berbalut kecap manis gurih.'
+          : 'Nasi goreng harum beraroma bawang dan cabai rawit berbalut kecap manis gurih, sajian praktis penghangat suasana.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
-          'Telur Ayam',
           'Bawang Merah & Putih',
           'Kecap Manis',
+          'Saus Tiram',
           'Cabai Rawit',
+          'Garam & Merica',
           'Bawang Goreng'
         ],
         prepTime: '15 Menit',
         difficulty: 'Mudah',
         servings: 2,
-        caloriesApprox: 360,
+        caloriesApprox: hasTelur ? 360 : 300,
         rating: 4.9,
         reviewsCount: 1850,
         imageUrl:
           'https://images.unsplash.com/photo-1512058564366-18510be2db19?auto=format&fit=crop&w=1000&q=80',
         steps: [
-          'Siapkan bumbu: haluskan 3 siung bawang merah, 2 siung bawang putih, 1 butir kemiri, dan cabai rawit sesuai selera.',
+          'Siapkan bumbu: haluskan 3 siung bawang merah, 2 siung bawang putih, dan cabai rawit sesuai selera.',
           'Panaskan 2 sdm minyak di wajan, tumis bumbu halus hingga matang dan harum semerbak.',
-          'Sisihkan bumbu ke tepi wajan, masukkan 1 butir telur dan orak-arik hingga matang.',
+          ...(hasTelur
+            ? ['Sisihkan bumbu ke tepi wajan, masukkan 1 butir telur dan orak-arik hingga matang.']
+            : []),
           `Masukkan ${isMieOnly ? 'mie yang telah direbus tiris' : 'nasi dingin (nasi pera)'} ke dalam wajan.`,
           'Bumbui dengan 2 sdm kecap manis, 1 sdm saus tiram, garam, dan lada bubuk secukupnya.',
           'Aduk cepat dengan api besar hingga bumbu menyatu merata dan aroma smokey wajan keluar. Sajikan hangat bertabur bawang goreng.'
@@ -1810,22 +2046,22 @@ export function generateDynamicRecipes(
     ];
   }
 
-  // 6. OLAHAN TAHU & TELUR (KOMBINASI FAVORIT RUMAHAN)
-  if (hasTahu || hasTelur) {
+  // 6A. KOMBINASI TAHU & TELUR
+  if (hasTahu && hasTelur) {
     return [
       {
         id: `rec-tahu-telur-1-${comboSlug}`,
         title: 'Tumis Tahu Telur Gurih Manis',
         description:
-          'Hidangan comfort food khas rumahan yang hangat dan ramah anak. Tahu sutra/putih dipotong dadu lalu ditumis harum bersama bawang putih, dituang telur kocok orak-arik lembut berbalut kecap manis gurih.',
+          'Hidangan comfort food khas rumahan yang hangat. Tahu putih dipotong dadu lalu ditumis harum bersama bawang putih, dituang telur kocok orak-arik lembut berbalut kecap manis gurih.',
         matchedIngredients: validIngredients,
         additionalIngredients: [
-          'bawang putih',
-          'kecap manis',
-          'saus tiram',
-          'daun bawang',
-          'garam & merica',
-          'minyak wijen'
+          'Bawang Putih',
+          'Kecap Manis',
+          'Saus Tiram',
+          'Daun Bawang',
+          'Garam & Merica',
+          'Minyak Goreng'
         ],
         prepTime: '15 Menit',
         difficulty: 'Mudah',
@@ -1854,28 +2090,183 @@ export function generateDynamicRecipes(
       },
       {
         id: `rec-tahu-telur-2-${comboSlug}`,
-        title: 'Sup Bening Segar Telur Wortel',
+        title: 'Tahu Orak-Arik Telur Pedas Manis',
         description:
-          'Kuah kaldu bening ringan kaya vitamin dan serat alami, sangat pas disantap hangat saat cuaca dingin atau untuk pemulihan stamina.',
+          'Perpaduan tahu goreng renyah di luar dan orak-arik telur lembut berbumbu bawang cabai yang cepat dibuat dan hemat biaya.',
         matchedIngredients: validIngredients,
-        additionalIngredients: ['daun seledri', 'kaldu ayam', 'bawang goreng'],
+        additionalIngredients: [
+          'Bawang Merah & Putih',
+          'Cabai Rawit Iris',
+          'Kecap Manis',
+          'Garam & Merica',
+          'Minyak Goreng'
+        ],
+        prepTime: '12 Menit',
+        difficulty: 'Mudah',
+        servings: 2,
+        caloriesApprox: 230,
+        rating: 4.8,
+        reviewsCount: 780,
+        imageUrl:
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+        steps: [
+          'Potong tahu menjadi dadu kecil, goreng hingga kecokelatan lalu tiriskan.',
+          'Tumis irisan bawang merah, bawang putih, dan cabai rawit hingga wangi.',
+          'Kocok lepas 2 butir telur dengan sejumput garam, tuang ke wajan dan orak-arik.',
+          'Masukkan tahu goreng, beri kecap manis dan merica bubuk secukupnya.',
+          'Aduk cepat hingga bumbu meresap dan sajikan hangat.'
+        ],
+        tips: 'Gunakan api sedang saat mengorak-arik telur agar teksturnya tetap lembut dan tidak kering.',
+        source: 'AI-Generated',
+        engineName: 'BEMAS Generative Culinary Engine',
+        categoryTags: [
+          '⚡ Menu Cepat (< 20 Mnt)',
+          '🏠 Masakan Rumahan',
+          '💰 Hemat / Tanggal Tua'
+        ]
+      },
+      {
+        id: `rec-tahu-telur-3-${comboSlug}`,
+        title: 'Omelet Tahu Lembut Saus Tiram',
+        description:
+          'Telur dadar tebal berisi potongan tahu lembut gurih dengan siraman tipis saus tiram aromatik yang mengenyangkan.',
+        matchedIngredients: validIngredients,
+        additionalIngredients: [
+          'Bawang Putih',
+          'Daun Bawang',
+          'Saus Tiram',
+          'Garam & Lada Bubuk',
+          'Minyak Goreng'
+        ],
         prepTime: '15 Menit',
         difficulty: 'Mudah',
-        servings: 3,
-        caloriesApprox: 180,
+        servings: 2,
+        caloriesApprox: 250,
         rating: 4.8,
-        reviewsCount: 840,
+        reviewsCount: 640,
         imageUrl:
-          'https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=1000&q=80',
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
         steps: [
-          'Kupas dan iris bulat tipis 2 buah wortel segar atau sayuran pendamping.',
-          'Didihkan 600ml air kaldu bersama 2 siung bawang putih geprek.',
-          'Masukkan irisan sayuran, masak hingga mulai empuk (sekitar 5 menit).',
-          'Kocok lepas 2 butir telur, tuang perlahan ke dalam kuah mendidih sambil diaduk memutar agar membentuk serabut telur yang cantik.',
-          'Bumbui dengan garam, lada bubuk, dan kaldu jamur secukupnya.',
-          'Matikan api, masukkan daun seledri cincang dan taburan bawang goreng renyah.'
+          'Potong kecil atau hancurkan kasar 3 kotak tahu putih.',
+          'Kocok 2 butir telur bersama garam, lada bubuk, daun bawang iris, dan potongan tahu.',
+          'Panaskan sedikit minyak di teflon, tuang adonan tahu telur dan masak dengan api kecil hingga matang kedua sisi.',
+          'Tumis singkat bawang putih cincang dengan 1 sdm saus tiram dan 2 sdm air sebagai saus siraman.',
+          'Siramkan saus hangat di atas omelet tahu dan sajikan segera.'
         ],
-        tips: 'Tuang telur saat kuah benar-benar mendidih bergolak agar serabut telur mengembang lembut.',
+        tips: 'Masak dengan api kecil dan tutup wajan sebentar agar bagian tengah omelet matang merata.',
+        source: 'AI-Generated',
+        engineName: 'BEMAS Generative Culinary Engine',
+        categoryTags: ['⚡ Menu Cepat (< 20 Mnt)', '🏠 Masakan Rumahan']
+      }
+    ];
+  }
+
+  // 6B. OLAHAN 100% MURNI TAHU (TANPA TELUR, TANPA SAYURAN TAMBAHAN)
+  if (hasTahu && !hasTelur) {
+    return [
+      {
+        id: `rec-tahu-1-${comboSlug}`,
+        title: 'Tahu Goreng Krispi Bawang Putih',
+        description:
+          'Potongan tahu putih renyah keemasan di luar namun tetap lembut di dalam dengan aroma gurih bawang putih dan ketumbar.',
+        matchedIngredients: validIngredients,
+        additionalIngredients: [
+          'Bawang Putih Halus',
+          'Ketumbar Bubuk',
+          'Garam & Kaldu Jamur',
+          'Air Secukupnya',
+          'Minyak Goreng'
+        ],
+        prepTime: '15 Menit',
+        difficulty: 'Mudah',
+        servings: 2,
+        caloriesApprox: 190,
+        rating: 4.9,
+        reviewsCount: 1050,
+        imageUrl:
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+        steps: [
+          'Potong tahu sesuai selera agar bumbu mudah meresap.',
+          'Larutkan bawang putih halus, ketumbar bubuk, garam, dan kaldu jamur dengan 100ml air.',
+          'Rendam potongan tahu dalam larutan bumbu selama 5-10 menit, lalu tiriskan.',
+          'Panaskan minyak goreng cukup banyak dengan api sedang-besar.',
+          'Goreng tahu hingga permukaan kering keemasan dan renyah. Angkat, tiriskan, dan sajikan hangat.'
+        ],
+        tips: 'Pastikan minyak sudah panas sebelum memasukkan tahu agar luarnya langsung garing dan tidak menyerap banyak minyak.',
+        source: 'AI-Generated',
+        engineName: 'BEMAS Generative Culinary Engine',
+        categoryTags: [
+          '⚡ Menu Cepat (< 20 Mnt)',
+          '🏠 Masakan Rumahan',
+          '💰 Hemat / Tanggal Tua'
+        ]
+      },
+      {
+        id: `rec-tahu-2-${comboSlug}`,
+        title: 'Tumis Tahu Kecap Pedas Manis',
+        description:
+          'Tahu goreng setengah matang dimasak bersama tumisan bawang merah, bawang putih, cabai rawit, dan kecap manis legit meresap.',
+        matchedIngredients: validIngredients,
+        additionalIngredients: [
+          'Kecap Manis',
+          'Bawang Merah & Putih',
+          'Cabai Rawit Iris',
+          'Saus Tiram',
+          'Garam & Gula'
+        ],
+        prepTime: '15 Menit',
+        difficulty: 'Mudah',
+        servings: 2,
+        caloriesApprox: 210,
+        rating: 4.8,
+        reviewsCount: 890,
+        imageUrl:
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+        steps: [
+          'Potong dadu tahu lalu goreng hingga berkulit kecokelatan, tiriskan.',
+          'Iris tipis bawang merah, bawang putih, dan cabai rawit.',
+          'Tumis bumbu iris dengan 1.5 sdm minyak hingga harum.',
+          'Masukkan tahu goreng, tambahkan 2 sdm kecap manis, 1 sdm saus tiram, sejumput garam, gula, dan 3 sdm air.',
+          'Aduk hingga kuah menyusut dan kecap melapisi seluruh permukaan tahu. Sajikan hangat.'
+        ],
+        tips: 'Tambahkan sedikit air saat memasukkan kecap agar bumbu tidak mudah gosong dan lebih meresap ke dalam tahu.',
+        source: 'AI-Generated',
+        engineName: 'BEMAS Generative Culinary Engine',
+        categoryTags: [
+          '⚡ Menu Cepat (< 20 Mnt)',
+          '🏠 Masakan Rumahan',
+          '💰 Hemat / Tanggal Tua'
+        ]
+      },
+      {
+        id: `rec-tahu-3-${comboSlug}`,
+        title: 'Tahu Kukus Siram Bawang Putih',
+        description:
+          'Sajian tahu kukus rendah minyak yang lembut lumer di mulut, disiram minyak bawang putih harum, kecap asin, dan taburan daun bawang.',
+        matchedIngredients: validIngredients,
+        additionalIngredients: [
+          'Bawang Putih Cincang',
+          'Kecap Asin',
+          'Minyak Goreng / Wijen',
+          'Daun Bawang Iris',
+          'Merica Bubuk'
+        ],
+        prepTime: '15 Menit',
+        difficulty: 'Mudah',
+        servings: 2,
+        caloriesApprox: 150,
+        rating: 4.8,
+        reviewsCount: 620,
+        imageUrl:
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+        steps: [
+          'Tata potongan tahu putih di piring tahan panas lalu kukus selama 7-10 menit hingga hangat lembut.',
+          'Buang kelebihan air kukusan di piring secara perlahan.',
+          'Tumis bawang putih cincang dengan 1.5 sdm minyak hingga kekuningan dan wangi.',
+          'Siramkan kecap asin, sejumput merica, dan minyak bawang putih panas ke atas tahu kukus.',
+          'Taburi irisan daun bawang segar dan sajikan segera.'
+        ],
+        tips: 'Gunakan api kecil saat menumis bawang putih agar renyah harum dan tidak pahit.',
         source: 'AI-Generated',
         engineName: 'BEMAS Generative Culinary Engine',
         categoryTags: [
@@ -1883,39 +2274,163 @@ export function generateDynamicRecipes(
           '🏠 Masakan Rumahan',
           '🥗 Sehat & Sayur'
         ]
-      },
+      }
+    ];
+  }
+
+  // 6C. OLAHAN TELUR (TANPA TAHU — MURNI TELUR, ATAU TELUR + WORTEL JIKA DIINPUT)
+  if (hasTelur && !hasTahu) {
+    return [
       {
-        id: `rec-tahu-telur-3-${comboSlug}`,
-        title: 'Orak-Arik Sayur Bumbu Gurih',
+        id: `rec-telur-1-${comboSlug}`,
+        title: 'Telur Dadar Bawang Gurih',
         description:
-          'Perpaduan sayuran segar dan telur orak-arik renyah kaya gizi dengan bumbu gurih yang sedap untuk sarapan atau bekal makan siang.',
+          'Telur dadar renyah di pinggiran dan lembut di tengah dengan irisan bawang merah, bawang putih, daun bawang, serta sentuhan cabai rawit.',
         matchedIngredients: validIngredients,
-        additionalIngredients: ['cabai merah', 'saus tiram', 'minyak kelapa'],
-        prepTime: '15 Menit',
+        additionalIngredients: [
+          'Bawang Merah Iris',
+          'Bawang Putih Cincang',
+          'Daun Bawang',
+          'Cabai Rawit',
+          'Garam & Merica',
+          'Minyak Goreng'
+        ],
+        prepTime: '10 Menit',
         difficulty: 'Mudah',
-        servings: 3,
-        caloriesApprox: 210,
-        rating: 4.7,
-        reviewsCount: 650,
+        servings: 2,
+        caloriesApprox: 220,
+        rating: 4.9,
+        reviewsCount: 1340,
         imageUrl:
           'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
         steps: [
-          'Siapkan dan potong bahan sayuran segar sesuai selera.',
-          'Tumis irisan bawang merah dan bawang putih cincang hingga harum.',
-          'Sisihkan tumisan bumbu ke tepi wajan, orak-arik 2 butir telur hingga matang.',
-          'Campurkan sayuran ke dalam wajan, tumis dengan api besar.',
-          'Bumbui dengan saus tiram, kecap asin, dan merica bubuk.',
-          'Masak sebentar hingga sayuran matang tapi tetap bertekstur renyah (crunchy).'
+          'Kocok lepas telur dalam mangkuk bersama garam dan merica bubuk hingga sedikit berbusa.',
+          'Masukkan irisan tipis bawang merah, bawang putih cincang, daun bawang, dan cabai rawit ke dalam kocokan telur.',
+          'Panaskan 2 sdm minyak goreng di wajan dengan api sedang.',
+          'Tuang kocokan telur, masak hingga bagian bawah kecokelatan dan pinggiran sedikit garing.',
+          'Balik perlahan dan masak sisi satunya hingga matang merata. Angkat dan sajikan hangat.'
         ],
-        tips: 'Masak dengan api besar dan waktu singkat agar nutrisi dan warna hijau sayuran tetap segar.',
+        tips: 'Kocok telur cukup lama sebelum digoreng agar telur dadar mengembang tebal dan bertekstur lembut.',
         source: 'AI-Generated',
         engineName: 'BEMAS Generative Culinary Engine',
         categoryTags: [
           '⚡ Menu Cepat (< 20 Mnt)',
-          '💰 Hemat / Tanggal Tua',
-          '🥗 Sehat & Sayur'
+          '🏠 Masakan Rumahan',
+          '💰 Hemat / Tanggal Tua'
         ]
-      }
+      },
+      {
+        id: `rec-telur-2-${comboSlug}`,
+        title: 'Orak-Arik Telur Kecap Manis',
+        description:
+          'Orak-arik telur lembut beraroma tumisan bawang putih dan bawang merah yang dibalut saus tiram serta kecap manis gurih.',
+        matchedIngredients: validIngredients,
+        additionalIngredients: [
+          'Bawang Putih & Merah',
+          'Kecap Manis',
+          'Saus Tiram',
+          'Garam & Lada Bubuk',
+          'Minyak Goreng'
+        ],
+        prepTime: '10 Menit',
+        difficulty: 'Mudah',
+        servings: 2,
+        caloriesApprox: 200,
+        rating: 4.8,
+        reviewsCount: 980,
+        imageUrl:
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+        steps: [
+          'Kocok lepas telur bersama sejumput garam dan lada bubuk.',
+          'Panaskan 1.5 sdm minyak di wajan, tumis irisan bawang putih dan bawang merah hingga harum.',
+          'Tuang kocokan telur, diamkan 10 detik lalu aduk orak-arik perlahan dengan api kecil-sedang.',
+          'Tambahkan 1.5 sdm kecap manis dan 1/2 sdm saus tiram saat telur hampir matang.',
+          'Aduk rata hingga bumbu melapisi telur dan sajikan hangat.'
+        ],
+        tips: 'Matikan api sesaat sebelum telur terlalu kering agar orak-arik tetap juicy dan lembut.',
+        source: 'AI-Generated',
+        engineName: 'BEMAS Generative Culinary Engine',
+        categoryTags: [
+          '⚡ Menu Cepat (< 20 Mnt)',
+          '🏠 Masakan Rumahan',
+          '💰 Hemat / Tanggal Tua'
+        ]
+      },
+      hasWortel
+        ? {
+            id: `rec-telur-wortel-${comboSlug}`,
+            title: 'Sup Bening Segar Telur Wortel',
+            description:
+              'Kuah kaldu bening ringan kaya serat dengan potongan wortel segar dan serabut telur lembut yang hangat menenangkan.',
+            matchedIngredients: validIngredients,
+            additionalIngredients: [
+              'Bawang Putih Cincang',
+              'Daun Seledri / Bawang',
+              'Kaldu Jamur / Ayam',
+              'Garam & Merica',
+              'Air Matang Secukupnya'
+            ],
+            prepTime: '15 Menit',
+            difficulty: 'Mudah',
+            servings: 2,
+            caloriesApprox: 180,
+            rating: 4.8,
+            reviewsCount: 940,
+            imageUrl:
+              'https://images.unsplash.com/photo-1547592166-23ac45744acd?auto=format&fit=crop&w=1000&q=80',
+            steps: [
+              'Kupas dan potong tipis wortel membentuk koin agar cepat empuk.',
+              'Didihkan 500 ml air bersama bawang putih memar hingga harum.',
+              'Masukkan potongan wortel dan masak selama 5 menit hingga mulai lunak.',
+              'Kocok lepas telur lalu tuang perlahan sambil diaduk memutar agar berserabut cantik.',
+              'Bumbui garam, kaldu bubuk, merica, serta taburan daun seledri lalu sajikan hangat.'
+            ],
+            tips: 'Tuang kocokan telur sedikit demi sedikit saat kuah mendidih ringan supaya seratnya halus.',
+            source: 'AI-Generated',
+            engineName: 'BEMAS Generative Culinary Engine',
+            categoryTags: [
+              '⚡ Menu Cepat (< 20 Mnt)',
+              '🏠 Masakan Rumahan',
+              '🥗 Sehat & Sayur'
+            ]
+          }
+        : {
+            id: `rec-telur-3-${comboSlug}`,
+            title: 'Telur Ceplok Masak Kecap',
+            description:
+              'Telur mata sapi yang dimasak sebentar dalam kuah kecap manis kental berbumbu bawang merah, bawang putih, dan cabai pedas gurih.',
+            matchedIngredients: validIngredients,
+            additionalIngredients: [
+              'Kecap Manis',
+              'Bawang Merah & Putih',
+              'Cabai Rawit',
+              'Garam & Gula',
+              'Air Secukupnya'
+            ],
+            prepTime: '15 Menit',
+            difficulty: 'Mudah',
+            servings: 2,
+            caloriesApprox: 240,
+            rating: 4.9,
+            reviewsCount: 1120,
+            imageUrl:
+              'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
+            steps: [
+              'Goreng telur ceplok (mata sapi) satu per satu hingga matang sesuai selera, sisihkan.',
+              'Tumis irisan bawang merah, bawang putih, dan cabai rawit dengan 1 sdm minyak hingga harum.',
+              'Tuangkan 2.5 sdm kecap manis, 50ml air matang, sejumput garam, dan gula pasir.',
+              'Masak kuah kecap hingga mendidih dan sedikit mengental.',
+              'Masukkan telur ceplok, siram-siram kuah kecap ke atas telur selama 1-2 menit agar meresap lalu sajikan.'
+            ],
+            tips: 'Sisakan kuning telur sedikit setengah matang saat menceplok jika ingin tekstur lebih creamy saat disiram kuah kecap.',
+            source: 'AI-Generated',
+            engineName: 'BEMAS Generative Culinary Engine',
+            categoryTags: [
+              '⚡ Menu Cepat (< 20 Mnt)',
+              '🏠 Masakan Rumahan',
+              '💰 Hemat / Tanggal Tua'
+            ]
+          }
     ];
   }
 
@@ -1938,18 +2453,12 @@ export function generateDynamicRecipes(
   return [
     {
       id: `rec-dyn-1-${slug}`,
-      title: `Tumis ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''} Saus Tiram Gurih`
+      title: `Tumis Gurih ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''}`
         .replace(/\s+/g, ' ')
         .trim(),
-      description: `Kreasi masakan praktis memanfaatkan ${validIngredients.join(' dan ')} dengan perpaduan saus tiram gurih, bawang putih aromatik, dan cita rasa rumahan yang nikmat.`,
+      description: `Kreasi masakan praktis memanfaatkan ${validIngredients.join(' dan ')} dengan bumbu dasar dapur minimal agar tetap gurih dan nikmat.`,
       matchedIngredients: validIngredients,
-      additionalIngredients: [
-        'Bawang Merah & Putih',
-        'Saus Tiram',
-        'Kecap Manis',
-        'Cabai Rawit Iris',
-        'Garam & Kaldu Jamur'
-      ],
+      additionalIngredients: ['Minyak Goreng', 'Garam', 'Merica / Lada', 'Air Matang'],
       prepTime: '15 Menit',
       difficulty: 'Mudah',
       servings: 2,
@@ -1959,15 +2468,14 @@ export function generateDynamicRecipes(
       imageUrl: contextualMainImage,
       steps: [
         `Cuci bersih dan siapkan seluruh bahan: potong ${validIngredients.join(' serta ')} sesuai ukuran gigitan.`,
-        'Cincang halus 2 siung bawang putih, iris 3 siung bawang merah, dan iris cabai rawit sesuai selera pedas.',
-        'Panaskan 2 sdm minyak di wajan dengan api sedang, tumis bumbu iris hingga harum kekuningan.',
-        `Masukkan ${mainIngredient} terlebih dahulu ke dalam wajan, aduk merata dan masak hingga mulai empuk.`,
+        'Panaskan 2 sdm minyak goreng di wajan dengan api sedang.',
+        `Masukkan ${mainIngredient} terlebih dahulu ke dalam wajan, aduk merata dan masak hingga mulai matang.`,
         validIngredients.length > 1
-          ? `Tambahkan ${validIngredients.slice(1).join(' dan ')}, lalu tuangkan 2 sdm saus tiram, 1 sdm kecap manis, garam, dan sedikit air matang.`
-          : 'Tambahkan 2 sdm saus tiram, 1 sdm kecap manis, 1/2 sdt garam, dan 30ml air matang.',
-        'Aduk cepat hingga bumbu meresap sempurna dan kuah mengental menyelimuti bahan. Angkat dan sajikan selagi hangat.'
+          ? `Tambahkan ${validIngredients.slice(1).join(' dan ')}, lalu bumbui dengan garam, merica secukupnya, dan sedikit air matang.`
+          : 'Bumbui dengan 1/2 sdt garam, sejumput merica, dan 30ml air matang.',
+        'Aduk cepat hingga bumbu dasar meresap sempurna dan seluruh bahan matang merata. Angkat dan sajikan selagi hangat.'
       ],
-      tips: `Masak dengan api sedang-tinggi agar aroma tumisan keluar maksimal dan tekstur alami ${mainIngredient} tetap segar dan tidak lembek.`,
+      tips: `Masak dengan api sedang-tinggi agar tekstur alami ${mainIngredient} tetap segar dan gurih meski hanya memakai bumbu dasar.`,
       source: 'AI-Generated',
       engineName: 'BEMAS Generative Culinary Engine',
       categoryTags: [
@@ -1981,15 +2489,9 @@ export function generateDynamicRecipes(
       title: `Sup Bening Segar ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''}`
         .replace(/\s+/g, ' ')
         .trim(),
-      description: `Kuah kaldu bening segar yang menghangatkan tubuh dengan isian ${validIngredients.join(' dan ')} kaya nutrisi alami.`,
+      description: `Kuah bening segar yang menghangatkan tubuh dengan isian ${validIngredients.join(' dan ')} tanpa perlu banyak bahan tambahan.`,
       matchedIngredients: validIngredients,
-      additionalIngredients: [
-        'Bawang Putih Geprek',
-        'Daun Bawang & Seledri',
-        'Kaldu Bubuk',
-        'Merica Halus',
-        'Bawang Goreng'
-      ],
+      additionalIngredients: ['Air Matang', 'Garam', 'Merica / Lada'],
       prepTime: '15 Menit',
       difficulty: 'Mudah',
       servings: 3,
@@ -2000,15 +2502,14 @@ export function generateDynamicRecipes(
         'https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=1000&q=80',
       steps: [
         `Bersihkan dan potong ${validIngredients.join(' serta ')} sesuai selera hidangan sup.`,
-        'Didihkan 600ml air kaldu dalam panci bersama 2 siung bawang putih geprek hingga wangi.',
-        `Masukkan ${mainIngredient}, masak selama 3-5 menit hingga mulai matang.`,
+        'Didihkan 600ml air matang dalam panci dengan api sedang.',
+        `Masukkan ${mainIngredient}, masak selama 3-5 menit hingga mulai empuk.`,
         validIngredients.length > 1
-          ? `Masukkan ${validIngredients.slice(1).join(' dan ')}, lalu bumbui dengan garam, lada bubuk, dan kaldu jamur secukupnya.`
-          : 'Bumbui dengan garam, lada bubuk, dan kaldu jamur secukupnya.',
-        'Aduk perlahan dan masak hingga seluruh bahan matang sempurna dan kuah kaldu terasa gurih segar.',
-        'Matikan api, masukkan irisan daun seledri dan taburan bawang goreng renyah di atas mangkuk saji.'
+          ? `Masukkan ${validIngredients.slice(1).join(' dan ')}, lalu bumbui dengan garam dan merica bubuk secukupnya.`
+          : 'Bumbui dengan garam dan merica bubuk secukupnya.',
+        'Aduk perlahan hingga seluruh bahan matang sempurna dan kuah terasa gurih segar. Angkat dan sajikan hangat.'
       ],
-      tips: 'Geprek bawang putih sebelum direbus ke dalam kaldu agar aroma kaldunya wangi semerbak dan kuahnya tetap jernih.',
+      tips: 'Gunakan api sedang setelah air mendidih agar sari alami bahan terekstrak perlahan dan kuahnya tetap jernih.',
       source: 'AI-Generated',
       engineName: 'BEMAS Generative Culinary Engine',
       categoryTags: [
@@ -2019,16 +2520,12 @@ export function generateDynamicRecipes(
     },
     {
       id: `rec-dyn-3-${slug}`,
-      title: `Orak-Arik Praktis ${mainIngredient} Bumbu Gurih`.replace(/\s+/g, ' ').trim(),
-      description: `Menu santap cepat dan praktis yang memadukan ${validIngredients.join(' dan ')} dengan bumbu gurih yang sedap untuk sarapan atau bekal makan siang.`,
+      title: `Oseng Praktis ${mainIngredient}${secondIngredient ? ` & ${secondIngredient}` : ''}`
+        .replace(/\s+/g, ' ')
+        .trim(),
+      description: `Menu santap cepat yang memadukan ${validIngredients.join(' dan ')} dengan bumbu dasar garam, gula, dan merica yang praktis.`,
       matchedIngredients: validIngredients,
-      additionalIngredients: [
-        'Telur Ayam (Opsional)',
-        'Bawang Merah & Putih',
-        'Saus Tiram',
-        'Minyak Kelapa / Margarin',
-        'Merica Bubuk'
-      ],
+      additionalIngredients: ['Minyak Goreng', 'Garam', 'Gula', 'Merica / Lada'],
       prepTime: '15 Menit',
       difficulty: 'Mudah',
       servings: 2,
@@ -2038,14 +2535,13 @@ export function generateDynamicRecipes(
       imageUrl:
         'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=1000&q=80',
       steps: [
-        `Iris atau cincang ${validIngredients.join(' dan ')} menjadi bagian-bagian kecil agar cepat matang.`,
-        'Panaskan sedikit minyak atau margarin di wajan, tumis bawang merah dan bawang putih cincang hingga harum.',
-        `Masukkan ${validIngredients.join(' dan ')}, lalu tumis dengan api sedang hingga mulai layu dan matang.`,
-        'Tambahkan 1 sdm saus tiram, 1/2 sdt kecap asin, merica bubuk, dan garam secukupnya.',
-        'Aduk cepat hingga seluruh bahan terbalut bumbu secara merata.',
-        'Angkat dan sajikan selagi panas sebagai lauk pendamping nasi hangat.'
+        `Iris atau potong ${validIngredients.join(' dan ')} menjadi bagian-bagian kecil agar cepat matang.`,
+        'Panaskan sedikit minyak goreng di wajan dengan api sedang.',
+        `Masukkan ${validIngredients.join(' dan ')}, lalu oseng hingga mulai matang dan harum.`,
+        'Tambahkan sejumput garam, sedikit gula, dan merica bubuk secukupnya.',
+        'Aduk rata hingga matang merata, lalu angkat dan sajikan selagi hangat.'
       ],
-      tips: 'Tambahkan sedikit margarin di akhir tumisan untuk memberikan aroma harum gurih khas masakan restoran.',
+      tips: 'Masak sebentar saja agar rasa asli bahan tetap dominan dan tidak terlalu berminyak.',
       source: 'AI-Generated',
       engineName: 'BEMAS Generative Culinary Engine',
       categoryTags: [

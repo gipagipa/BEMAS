@@ -193,16 +193,7 @@ function getOrInitProState(userId: string): UserProState {
       monthlyPhotoMonth: month,
       monthlyPhotosUsed: 0
     },
-    pantry: [
-      {
-        id: 'pan-1',
-        name: 'Telur Ayam',
-        quantityLevel: 'full',
-        estimatedExpiryAt: Date.now() + 2 * DAY_MS,
-        source: 'manual',
-        updatedAt: new Date().toISOString()
-      }
-    ],
+    pantry: [],
     mealPlans,
     shoppingList: [
       {
@@ -266,8 +257,12 @@ function buildMockProOverview(st: UserProState, replanTriggered = false): ProOve
       cookedCount,
       dinedOutCount: st.dineOutLogs.length,
       skippedCount: st.mealPlans.filter(p => p.status === 'skipped').length,
-      estimatedSavedFoodValueIdr: cookedCount * 6000,
-      estimatedTotalSavingsIdr: cookedCount * 10000
+      estimatedSavedFoodValueIdr: cookedCount * 7500,
+      estimatedTotalSavingsIdr: cookedCount * 14500,
+      cookSavingsVsWarungIdr: cookedCount * 7000,
+      avgWarungPricePerServingIdr: 19000,
+      urgentSavedCount: cookedCount,
+      savedFoodUnitValueIdr: 7500
     },
     tiredMode: {
       fastRecipe: {
@@ -672,13 +667,29 @@ export async function mockApiFetch(
       }
       const id = `place-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const rawMenus = Array.isArray(body.menuList) ? body.menuList : [];
-      const menuList: MenuItem[] = rawMenus.map((m: Record<string, unknown>, idx) => ({
-        id: typeof m.id === 'string' && m.id.trim() ? sanitizeText(m.id) : `${id}-m-${idx}`,
-        name: sanitizeText(String(m.name || '')),
-        price: Math.max(0, Math.round(Number(m.price) || 0)),
-        ...(m.description ? { description: sanitizeText(String(m.description)) } : {}),
-        ...(m.isPopular ? { isPopular: true } : {})
-      }));
+      const fallbackPrice =
+        body.priceRange === 'Mahal' ? 55000 : body.priceRange === 'Sedang' ? 28000 : 15000;
+      const cleanedMenus: MenuItem[] = rawMenus
+        .map((m: Record<string, unknown>, idx) => ({
+          id: typeof m.id === 'string' && m.id.trim() ? sanitizeText(m.id) : `${id}-m-${idx}`,
+          name: sanitizeText(String(m.name || '')),
+          price: Math.max(0, Math.round(Number(m.price) || 0)),
+          ...(m.description ? { description: sanitizeText(String(m.description)) } : {}),
+          ...(m.isPopular ? { isPopular: true } : {})
+        }))
+        .filter(item => item.name.length > 0);
+      const menuList: MenuItem[] =
+        cleanedMenus.length > 0
+          ? cleanedMenus
+          : [
+              {
+                id: `${id}-m-0`,
+                name: sanitizeText(String(body.featuredMenu || 'Menu Unggulan')),
+                price: fallbackPrice,
+                description: 'Menu unggulan',
+                isPopular: true
+              }
+            ];
       const created: CulinaryPlace = {
         id,
         name: sanitizeText(String(body.name || '')),
@@ -699,6 +710,35 @@ export async function mockApiFetch(
       };
       state.places.unshift(created);
       return jsonResponse({ success: true, place: created }, 201);
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/geocode/search') {
+      const q = (parsedUrl.searchParams.get('q') || '').trim();
+      if (q.length < 2) {
+        return jsonResponse({ success: false, error: 'Masukkan minimal 2 karakter untuk mencari alamat.' }, 400);
+      }
+      return jsonResponse({
+        success: true,
+        results: [
+          {
+            displayName: `${q}, Karang Joang, Balikpapan Utara, Kalimantan Timur`,
+            lat: -1.1525,
+            lng: 116.863
+          }
+        ]
+      });
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/geocode/reverse') {
+      const lat = Number(parsedUrl.searchParams.get('lat'));
+      const lng = Number(parsedUrl.searchParams.get('lng'));
+      if (!isValidCoordinate(lat, lng)) {
+        return jsonResponse({ success: false, error: 'Koordinat tidak valid.' }, 400);
+      }
+      return jsonResponse({
+        success: true,
+        address: `Jl. Soekarno Hatta, Balikpapan (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+      });
     }
 
     const patchPlaceMatch = path.match(/^\/api\/v1\/admin\/places\/([^/]+)$/);
@@ -930,8 +970,35 @@ export async function mockApiFetch(
     if (!authUser) return jsonResponse({ success: false, error: 'Autentikasi diperlukan.' }, 401);
     const body = parseJsonBody(init);
     const st = getOrInitProState(authUser.id);
-    const weeklyBudgetIdr = Number(body.weeklyBudgetIdr) || 150000;
-    const dineOutBudgetIdr = Number(body.dineOutBudgetIdr) || 50000;
+    const defaultServings = Number(body.defaultServings ?? 1);
+    const weeklyBudgetIdr = Number(body.weeklyBudgetIdr ?? 150000);
+    const dineOutBudgetIdr = Number(body.dineOutBudgetIdr ?? 50000);
+    const minWeekly = defaultServings * 7 * 7000;
+    if (!Number.isInteger(defaultServings) || defaultServings < 1 || defaultServings > 15) {
+      return jsonResponse({ success: false, error: 'Jumlah porsi harus antara 1 sampai 15 orang.' }, 400);
+    }
+    if (!Number.isFinite(weeklyBudgetIdr) || weeklyBudgetIdr < minWeekly || weeklyBudgetIdr > 10000000) {
+      return jsonResponse(
+        { success: false, error: `Budget mingguan minimal Rp ${minWeekly.toLocaleString('id-ID')}.` },
+        400
+      );
+    }
+    if (!Number.isFinite(dineOutBudgetIdr) || dineOutBudgetIdr < 0 || dineOutBudgetIdr >= weeklyBudgetIdr) {
+      return jsonResponse(
+        { success: false, error: 'Budget makan di luar harus lebih kecil dari total budget mingguan.' },
+        400
+      );
+    }
+    const minCook = defaultServings * 3 * 7000;
+    if (weeklyBudgetIdr - dineOutBudgetIdr < minCook) {
+      return jsonResponse(
+        {
+          success: false,
+          error: `Budget makan di luar terlalu besar sehingga sisa budget masak sendiri tidak mencukupi (minimal sisa Rp ${minCook.toLocaleString('id-ID')}).`
+        },
+        400
+      );
+    }
     const rawIngredients = String(body.initialIngredientsText || '')
       .split(/[,;\n]/)
       .map(s => s.trim())
@@ -988,22 +1055,44 @@ export async function mockApiFetch(
     return jsonResponse(buildMockProOverview(nextState));
   }
 
+  const QRIS_TTL_MS = 15 * 60 * 1000;
+  const reconcileMockExpiry = (tx: PaymentTransaction): PaymentTransaction => {
+    if (tx.status !== 'pending') return tx;
+    const createdMs = Date.parse(tx.createdAt);
+    if (Number.isFinite(createdMs) && Date.now() - createdMs >= QRIS_TTL_MS) {
+      tx.status = 'expired';
+    }
+    return tx;
+  };
+
   if (method === 'POST' && path === '/api/v1/pro/subscriptions/checkout') {
     const authUser = getAuthenticatedUser(init);
     if (!authUser) return jsonResponse({ success: false, error: 'Autentikasi diperlukan.' }, 401);
     const body = parseJsonBody(init);
     const packageId = body.packageId === 'semester_59k' ? 'semester_59k' : 'monthly_15k';
     const amountIdr = packageId === 'semester_59k' ? 59000 : 15000;
+    state.paymentTransactions.filter(t => t.userId === authUser.id).forEach(reconcileMockExpiry);
+    const activePending = state.paymentTransactions.filter(
+      t => t.userId === authUser.id && t.status === 'pending'
+    );
+    const existingSame = activePending.find(t => t.packageId === packageId);
+    if (existingSame) {
+      activePending.filter(t => t.id !== existingSame.id).forEach(t => { t.status = 'cancelled'; });
+      return jsonResponse({ success: true, transaction: existingSame, reused: true }, 200);
+    }
+    activePending.forEach(t => { t.status = 'cancelled'; });
+
+    const txId = `tx-qris-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const tx: PaymentTransaction = {
-      id: `tx-qris-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: txId,
       userId: authUser.id,
       userName: authUser.name,
       userEmail: authUser.email,
       packageId,
       amountIdr,
-      method: 'QRIS_SANDBOX',
+      method: 'QRIS',
       status: 'pending',
-      qrisCode: `BEMAS-QRIS-SANDBOX|${packageId}|RP${amountIdr}`,
+      qrisCode: `BEMAS-QRIS|${packageId}|RP${amountIdr}|${txId}`,
       createdAt: new Date().toISOString(),
       paidAt: null
     };
@@ -1011,15 +1100,10 @@ export async function mockApiFetch(
     return jsonResponse({ success: true, transaction: tx }, 201);
   }
 
-  if (method === 'POST' && path === '/api/v1/pro/subscriptions/confirm-sandbox') {
-    const authUser = getAuthenticatedUser(init);
-    if (!authUser) return jsonResponse({ success: false, error: 'Autentikasi diperlukan.' }, 401);
-    const body = parseJsonBody(init);
-    const tx = state.paymentTransactions.find(t => t.id === body.transactionId && t.userId === authUser.id);
-    if (!tx) return jsonResponse({ success: false, error: 'Transaksi tidak ditemukan.' }, 404);
+  const settleMockTx = (tx: PaymentTransaction) => {
     tx.status = 'paid';
     tx.paidAt = new Date().toISOString();
-    const st = getOrInitProState(authUser.id);
+    const st = getOrInitProState(tx.userId);
     const durationDays = tx.packageId === 'semester_59k' ? 180 : 30;
     const nextState: UserProState = {
       ...st,
@@ -1030,8 +1114,74 @@ export async function mockApiFetch(
       cancelledAt: null,
       updatedAt: new Date().toISOString()
     };
-    state.proStates.set(authUser.id, nextState);
-    return jsonResponse(buildMockProOverview(nextState));
+    state.proStates.set(tx.userId, nextState);
+    return buildMockProOverview(nextState);
+  };
+
+  const txStatusMatch = path.match(/^\/api\/v1\/pro\/subscriptions\/transactions\/([^/]+)$/);
+  if (method === 'GET' && txStatusMatch) {
+    const authUser = getAuthenticatedUser(init);
+    if (!authUser) return jsonResponse({ success: false, error: 'Autentikasi diperlukan.' }, 401);
+    const txId = decodeURIComponent(txStatusMatch[1]);
+    const tx = state.paymentTransactions.find(t => t.id === txId && t.userId === authUser.id);
+    if (!tx) return jsonResponse({ success: false, error: 'Transaksi tidak ditemukan.' }, 404);
+    reconcileMockExpiry(tx);
+    if (tx.status === 'paid') {
+      return jsonResponse({
+        success: true,
+        transaction: tx,
+        overview: buildMockProOverview(getOrInitProState(authUser.id))
+      });
+    }
+    return jsonResponse({ success: true, transaction: tx });
+  }
+
+  const txCancelMatch = path.match(/^\/api\/v1\/pro\/subscriptions\/transactions\/([^/]+)\/cancel$/);
+  if (method === 'POST' && txCancelMatch) {
+    const authUser = getAuthenticatedUser(init);
+    if (!authUser) return jsonResponse({ success: false, error: 'Autentikasi diperlukan.' }, 401);
+    const txId = decodeURIComponent(txCancelMatch[1]);
+    const tx = state.paymentTransactions.find(t => t.id === txId && t.userId === authUser.id);
+    if (!tx) return jsonResponse({ success: false, error: 'Transaksi tidak ditemukan.' }, 404);
+    reconcileMockExpiry(tx);
+    if (tx.status !== 'pending') return jsonResponse({ success: false, error: 'Transaksi sudah diproses.' }, 409);
+    tx.status = 'cancelled';
+    return jsonResponse({ success: true, transaction: tx });
+  }
+
+  if (method === 'POST' && path === '/api/v1/pro/subscriptions/confirm-sandbox') {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'Pembayaran QRIS diverifikasi otomatis oleh sistem setelah dana diterima.'
+      },
+      403
+    );
+  }
+
+  if (method === 'POST' && path === '/api/v1/pro/subscriptions/webhook') {
+    const headersObj = (init?.headers as Record<string, string>) || {};
+    const secret = headersObj['x-webhook-secret'] || headersObj['X-Webhook-Secret'];
+    if (secret !== 'bemas-dev-webhook-secret') {
+      return jsonResponse({ success: false, error: 'Tanda tangan webhook tidak valid.' }, 401);
+    }
+    const body = parseJsonBody(init);
+    const tx = state.paymentTransactions.find(t => t.id === body.transactionId);
+    if (!tx) return jsonResponse({ success: false, error: 'Transaksi tidak ditemukan.' }, 404);
+    if (body.amountIdr !== undefined && Number(body.amountIdr) !== tx.amountIdr) {
+      return jsonResponse({ success: false, error: 'Nominal pembayaran tidak sesuai.' }, 400);
+    }
+    reconcileMockExpiry(tx);
+    if (body.status === 'paid' && tx.status === 'paid') {
+      return jsonResponse({ success: true, idempotent: true, transaction: tx });
+    }
+    if (tx.status !== 'pending') return jsonResponse({ success: false, error: 'Transaksi sudah diproses.' }, 409);
+    if (body.status === 'failed') {
+      tx.status = 'failed';
+      return jsonResponse({ success: true, transaction: tx });
+    }
+    const overview = settleMockTx(tx);
+    return jsonResponse({ success: true, transaction: tx, overview });
   }
 
   if (method === 'POST' && path === '/api/v1/pro/subscriptions/cancel') {
@@ -1177,7 +1327,12 @@ export async function mockApiFetch(
     const st = getOrInitProState(authUser.id);
     if (st.planTier === 'free') return jsonResponse({ success: false, error: 'Khusus BEMAS Pro / Trial.' }, 403);
     const body = parseJsonBody(init);
-    const names = Array.isArray(body.detectedIngredients) ? (body.detectedIngredients as string[]) : ['Telur Ayam'];
+    const names = Array.isArray(body.detectedIngredients)
+      ? (body.detectedIngredients as unknown[]).map(x => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (names.length === 0) {
+      return jsonResponse({ success: false, error: 'Masukkan minimal satu bahan kulkas untuk disinkronkan.' }, 400);
+    }
     const pantry: PantryItem[] = names.map((name, i) => ({
       id: `pan-sync-${i}-${Date.now()}`,
       name,
@@ -1347,6 +1502,20 @@ export async function mockApiFetch(
           };
     state.proStates.set(userId, nextState);
     return jsonResponse({ success: true, state: nextState });
+  }
+
+  const adminSettleMatch = path.match(/^\/api\/v1\/admin\/pro\/transactions\/([^/]+)\/settle$/);
+  if (method === 'POST' && adminSettleMatch) {
+    const authUser = getAuthenticatedUser(init);
+    if (!authUser || authUser.role !== 'admin') {
+      return jsonResponse({ success: false, error: 'Akses khusus Admin.' }, 403);
+    }
+    const txId = decodeURIComponent(adminSettleMatch[1]);
+    const tx = state.paymentTransactions.find(t => t.id === txId);
+    if (!tx) return jsonResponse({ success: false, error: 'Transaksi tidak ditemukan.' }, 404);
+    if (tx.status !== 'pending') return jsonResponse({ success: false, error: 'Transaksi sudah diproses.' }, 409);
+    const overview = settleMockTx(tx);
+    return jsonResponse({ success: true, transaction: tx, overview });
   }
 
   return jsonResponse({ success: false, error: 'Endpoint mock tidak ditemukan.' }, 404);

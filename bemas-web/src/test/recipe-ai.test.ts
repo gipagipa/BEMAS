@@ -159,8 +159,8 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
                   {
                     text: JSON.stringify([
                       {
-                        title: 'Nasi Goreng Telur Spesial AI',
-                        description: 'Nasi goreng harum buatan AI.',
+                        title: 'Orak-Arik Telur Bawang Spesial AI',
+                        description: 'Orak-arik telur bawang harum buatan AI.',
                         matchedIngredients: ['Telur Ayam', 'Bawang'],
                         additionalIngredients: ['Garam'],
                         prepTime: '10 Menit',
@@ -180,13 +180,56 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       // Panggilan pertama memanggil API Gemini
       const firstCall = await generateRecipesWithAI(['Telur Ayam', 'Bawang']);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(firstCall[0].title).toBe('Nasi Goreng Telur Spesial AI');
+      expect(firstCall[0].title).toBe('Orak-Arik Telur Bawang Spesial AI');
       expect(firstCall[0].source).toBe('AI-Generated');
 
       // Panggilan kedua dengan urutan/huruf berbeda harus mengambil langsung dari cache tanpa memanggil API lagi
       const secondCall = await generateRecipesWithAI(['bawang', 'TELUR AYAM']);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(secondCall[0].title).toBe('Nasi Goreng Telur Spesial AI');
+      expect(secondCall[0].title).toBe('Orak-Arik Telur Bawang Spesial AI');
+    });
+
+    it('Strict Ingredient Matching: input hanya Tahu Putih tidak boleh memunculkan Telur, dan halusinasi AI berbahan asing disaring', async () => {
+      const tofuOnly = await generateRecipesWithAI(['Tahu Putih']);
+      expect(tofuOnly.length).toBeGreaterThan(0);
+      tofuOnly.forEach(recipe => {
+        expect(recipe.title.toLowerCase()).not.toContain('telur');
+        const allItems = [...recipe.matchedIngredients, ...recipe.additionalIngredients].join(' ').toLowerCase();
+        expect(allItems).not.toMatch(/\btelur\b/);
+      });
+
+      storage.setGeminiApiKey('AIzaSyDummyKeyForTest');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify([
+                      {
+                        title: 'Sup Ayam Jagung Spesial',
+                        description: 'Resep halusinasi yang menyisipkan ayam dan jagung.',
+                        matchedIngredients: ['Tahu Putih', 'Dada Ayam'],
+                        additionalIngredients: ['Jagung Manis'],
+                        prepTime: '15 Menit',
+                        difficulty: 'Mudah',
+                        servings: 2,
+                        steps: ['Rebus ayam dan jagung bersama tahu.']
+                      }
+                    ])
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      } as Response);
+
+      const guardedResult = await generateRecipesWithAI(['Tahu Putih', 'Cabai']);
+      expect(guardedResult.length).toBeGreaterThan(0);
+      expect(guardedResult[0].title.toLowerCase()).not.toContain('ayam');
     });
 
     it('Exceptional Flow 3a (Koneksi API Gagal): menangani error API dengan lemparan error pada strictApi atau fallback lokal', async () => {
@@ -227,6 +270,26 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       expect(customRecipes[0].title).toContain('Kentang');
       expect(customRecipes[0].steps.some(st => st.includes('Kentang'))).toBe(true);
       expect(customRecipes[0].source).toBe('AI-Generated');
+    });
+
+    it('Input 2 Bahan Saja: tidak boleh mewajibkan saus tiram, kecap, tepung, atau bahan non-dasar di luar input pengguna', async () => {
+      const twoIngRecipes = await generateRecipesWithAI(['Kentang', 'Sosis']);
+      const forbiddenExtras = /saus tiram|kecap|tepung|terasi|daun bawang|seledri|bawang goreng|kaldu jamur|kaldu bubuk|cabai/i;
+
+      twoIngRecipes.forEach(recipe => {
+        expect(recipe.additionalIngredients.join(' ')).not.toMatch(forbiddenExtras);
+        expect(recipe.steps.join(' ')).not.toMatch(forbiddenExtras);
+        const nonBasicDetailed = (recipe.detailedIngredients || []).filter(
+          d => d.isMain === false
+        );
+        expect(nonBasicDetailed.map(d => d.name).join(' ')).not.toMatch(forbiddenExtras);
+      });
+
+      const tempeTahuRecipes = await generateRecipesWithAI(['Tempe', 'Tahu Putih']);
+      tempeTahuRecipes.forEach(recipe => {
+        expect(recipe.additionalIngredients.join(' ')).not.toMatch(forbiddenExtras);
+        expect(recipe.steps.join(' ').toLowerCase()).toContain('tahu');
+      });
     });
 
     it('harus menyaring resep berdasarkan kategori dengan benar (mendukung label dengan maupun tanpa emoji)', () => {

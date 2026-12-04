@@ -106,6 +106,103 @@ function extractRecipeQueryWords(text: string): string[] {
     .filter(w => w.length > 2 && !RECIPE_QUERY_STOPWORDS.has(w));
 }
 
+const GENERIC_INGREDIENT_MODIFIERS = new Set([
+  'putih',
+  'sutra',
+  'segar',
+  'muda',
+  'merah',
+  'hijau',
+  'kecil',
+  'besar',
+  'kupas',
+  'potong',
+  'cincang',
+  'iris',
+  'goreng',
+  'rebus'
+]);
+
+const CULINARY_ACTION_WORDS = new Set([
+  'goreng',
+  'tumis',
+  'rebus',
+  'bakar',
+  'kukus',
+  'kuah',
+  'pedas',
+  'manis',
+  'gurih',
+  'enak',
+  'praktis',
+  'cepat',
+  'kilat',
+  'singkat',
+  'menit',
+  'bawah',
+  'sehat',
+  'diet',
+  'sederhana',
+  'rumahan',
+  'spesial',
+  'olah',
+  'olahan'
+]);
+
+function normalizeMainIngredientTokens(ingredientName: string): string[] {
+  const cleaned = ingredientName
+    .toLowerCase()
+    .replace(/\btel[uo]r\s+ayam\b/g, 'telur')
+    .replace(/[^a-z0-9\s]+/gi, ' ')
+    .split(/\s+/)
+    .map(t => t.trim())
+    .filter(t => t.length > 2 && !GENERIC_INGREDIENT_MODIFIERS.has(t));
+  return cleaned;
+}
+
+function isMainIngredientCovered(mainIngredientName: string, promptWordSet: Set<string>): boolean {
+  const tokens = normalizeMainIngredientTokens(mainIngredientName);
+  if (tokens.length === 0) return false;
+  return tokens.some(tok => {
+    if (promptWordSet.has(tok)) return true;
+    if (tok === 'telur' && promptWordSet.has('telor')) return true;
+    if (tok === 'telor' && promptWordSet.has('telur')) return true;
+    return false;
+  });
+}
+
+export function matchCuratedRecipes(queryWords: string[]) {
+  if (!Array.isArray(queryWords) || queryWords.length === 0) return [];
+  const promptWordSet = new Set(queryWords.map(w => w.toLowerCase().trim()).filter(Boolean));
+
+  return CURATED_RECIPES.map(recipe => {
+    const mainItems =
+      Array.isArray(recipe.detailedIngredients) && recipe.detailedIngredients.length > 0
+        ? recipe.detailedIngredients.filter(item => item.isMain).map(item => item.name)
+        : recipe.matchedIngredients;
+
+    if (mainItems.length === 0) return null;
+
+    const allMainCovered = mainItems.every(mainName =>
+      isMainIngredientCovered(mainName, promptWordSet)
+    );
+    if (!allMainCovered) return null;
+
+    const recipeWords = new Set(
+      `${recipe.title} ${recipe.matchedIngredients.join(' ')} ${recipe.description}`
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]+/gi, ' ')
+        .split(/\s+/)
+        .filter(Boolean)
+    );
+    const matchCount = queryWords.filter(w => recipeWords.has(w)).length;
+    return { recipe, matchCount };
+  })
+    .filter((item): item is NonNullable<typeof item> => Boolean(item && item.matchCount > 0))
+    .sort((a, b) => b.matchCount - a.matchCount)
+    .map(item => item.recipe);
+}
+
 function parsePrepTimeMinutes(prepTime: string): number {
   const match = prepTime.match(/\d+/);
   return match ? parseInt(match[0], 10) : Number.POSITIVE_INFINITY;
@@ -227,31 +324,27 @@ export function getLocalAgentResponse(prompt: string): string {
 
   if (isFastRecipeQuery) {
     const queryWords = extractRecipeQueryWords(cleanPrompt).filter(
-      w => !['cepat', 'kilat', 'praktis', 'singkat', 'menit', 'bawah'].includes(w)
+      w => !CULINARY_ACTION_WORDS.has(w)
     );
-    const fastRecipes = CURATED_RECIPES.filter(r => parsePrepTimeMinutes(r.prepTime) <= 15);
+    const extractedFastIngredients = queryWords.filter(w => isValidIngredient(w));
+    const curatedFastMatches =
+      extractedFastIngredients.length > 0
+        ? matchCuratedRecipes(extractedFastIngredients).filter(
+            r => parsePrepTimeMinutes(r.prepTime) <= 15
+          )
+        : CURATED_RECIPES.filter(r => parsePrepTimeMinutes(r.prepTime) <= 15);
+
+    const fastRecipes =
+      curatedFastMatches.length > 0
+        ? curatedFastMatches
+        : extractedFastIngredients.length > 0
+        ? generateDynamicRecipes(extractedFastIngredients).filter(
+            r => parsePrepTimeMinutes(r.prepTime) <= 15
+          )
+        : [];
 
     if (fastRecipes.length > 0) {
-      const rankedFastRecipes = [...fastRecipes].sort((a, b) => {
-        if (queryWords.length === 0) return 0;
-        const wordsA = new Set(
-          `${a.title} ${a.matchedIngredients.join(' ')} ${a.description}`
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]+/gi, ' ')
-            .split(/\s+/)
-        );
-        const wordsB = new Set(
-          `${b.title} ${b.matchedIngredients.join(' ')} ${b.description}`
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]+/gi, ' ')
-            .split(/\s+/)
-        );
-        const scoreA = queryWords.filter(w => wordsA.has(w)).length;
-        const scoreB = queryWords.filter(w => wordsB.has(w)).length;
-        return scoreB - scoreA;
-      });
-
-      const listText = rankedFastRecipes
+      const listText = fastRecipes
         .map(
           (recipe, idx) =>
             `${idx + 1}. **${recipe.title}** (${recipe.prepTime} • ${recipe.difficulty})\n` +
@@ -260,7 +353,7 @@ export function getLocalAgentResponse(prompt: string): string {
         )
         .join('\n\n');
 
-      const topFast = rankedFastRecipes[0];
+      const topFast = fastRecipes[0];
       return (
         `⏱️ **Rekomendasi Resep Praktis (≤ 15 Menit)**\n\n` +
         `Berikut pilihan menu cepat dan lezat yang siap dalam 15 menit:\n\n` +
@@ -270,25 +363,14 @@ export function getLocalAgentResponse(prompt: string): string {
     }
   }
 
-  // 6. Pencocokan Resep berdasarkan kata kunci bahan (word-aware, bebas tanda baca & stopwords)
+  // 6. Pencocokan Resep berdasarkan kata kunci bahan (semua bahan utama harus tercakup)
   const queryWords = extractRecipeQueryWords(cleanPrompt);
-  const matchedRecipes =
-    queryWords.length === 0
-      ? []
-      : CURATED_RECIPES.map(recipe => {
-          const recipeWords = new Set(
-            `${recipe.title} ${recipe.matchedIngredients.join(' ')} ${recipe.description}`
-              .toLowerCase()
-              .replace(/[^a-z0-9\s]+/gi, ' ')
-              .split(/\s+/)
-              .filter(Boolean)
-          );
-          const matchCount = queryWords.filter(w => recipeWords.has(w)).length;
-          return { recipe, matchCount };
-        })
-          .filter(item => item.matchCount > 0)
-          .sort((a, b) => b.matchCount - a.matchCount)
-          .map(item => item.recipe);
+  const extractedIngredients = queryWords.filter(
+    w => !CULINARY_ACTION_WORDS.has(w) && isValidIngredient(w)
+  );
+  const matchedRecipes = matchCuratedRecipes(
+    extractedIngredients.length > 0 ? extractedIngredients : queryWords
+  );
 
   if (matchedRecipes.length > 0) {
     const topRecipe = matchedRecipes[0];
@@ -310,10 +392,9 @@ export function getLocalAgentResponse(prompt: string): string {
     );
   }
 
-  // 6b. Synthesizer dinamis bila pengguna menyebut bahan dapur di luar 3 resep kurasi (misal: ayam, tempe, kangkung, ikan, mie)
-  const candidateIngredients = queryWords.filter(w => isValidIngredient(w));
-  if (candidateIngredients.length > 0 && hasCulinaryIntent) {
-    const dynamicList = generateDynamicRecipes(candidateIngredients);
+  // 6b. Synthesizer dinamis bila pengguna menyebut bahan dapur yang belum tercakup penuh oleh resep kurasi
+  if (extractedIngredients.length > 0 && hasCulinaryIntent) {
+    const dynamicList = generateDynamicRecipes(extractedIngredients);
     if (dynamicList.length > 0) {
       const topDynamic = dynamicList[0];
       return (

@@ -675,7 +675,7 @@ useEffect(() => {
       )}
 
       {/* Breadcrumbs */}
-      <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-2 text-xs text-[#63564F] font-medium min-w-0">
+      <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-2 px-5 sm:px-8 text-xs text-[#63564F] font-medium min-w-0">
         <button
           type="button"
           onClick={onGoHome}

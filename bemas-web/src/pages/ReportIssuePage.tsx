@@ -113,7 +113,7 @@ export const ReportIssuePage: React.FC<ReportIssuePageProps> = ({ currentUser, o
   return (
     <div className="space-y-6 pb-16 max-w-5xl mx-auto animate-bemas-up">
       {/* Breadcrumbs */}
-      <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-[#63564F] font-medium">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 px-6 sm:px-9 text-xs text-[#63564F] font-medium">
         <button
           type="button"
           onClick={onGoHome}

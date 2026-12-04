@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Bell,
   Camera,
   Check,
   CheckCircle2,
@@ -189,8 +188,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   onNavigateToMap,
   onNavigateToSubscription,
   onOpenChefRecipe,
-  onOpenRecipeWithIngredients,
-  onSyncNotifications
+  onOpenRecipeWithIngredients
 }) => {
   const [subTab, setSubTab] = useState<ProSubTab>('plan');
   const [overview, setOverview] = useState<ProOverviewResponse | null>(null);
@@ -225,15 +223,14 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
 
   // Onboarding F1 state
   const [showOnboardingEditor, setShowOnboardingEditor] = useState(false);
+  const [onboardingError, setOnboardingError] = useState<string | null>(null);
   const [weeklyBudget, setWeeklyBudget] = useState(150000);
   const [dineOutBudget, setDineOutBudget] = useState(50000);
   const [servings, setServings] = useState(1);
   const [maxMinutes, setMaxMinutes] = useState(20);
   const [selectedTools, setSelectedTools] = useState<string[]>(['Satu Kompor', 'Wajan / Teflon']);
   const [selectedDiets, setSelectedDiets] = useState<string[]>([]);
-  const [initialIngredientsText, setInitialIngredientsText] = useState(
-    'Telur Ayam, Tempe, Bawang Putih, Kecap'
-  );
+  const [initialIngredientsText, setInitialIngredientsText] = useState('');
 
   // F8 Mode Hari Capek
   const [tiredModeActive, setTiredModeActive] = useState(false);
@@ -243,9 +240,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   const [manualLevel, setManualLevel] = useState<PantryQuantityLevel>('full');
 
   // F10 Weekly fridge sync
-  const [weeklySyncInput, setWeeklySyncInput] = useState(
-    'Telur Ayam, Tahu Putih, Kangkung, Bawang Merah'
-  );
+  const [weeklySyncInput, setWeeklySyncInput] = useState('');
 
   // F9 Receipt & Traditional Market Scanner + Mandatory Confirm
   const [receiptMode, setReceiptMode] = useState<'receipt' | 'traditional_market'>('receipt');
@@ -256,9 +251,6 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   const [receiptPhotoName, setReceiptPhotoName] = useState<string | null>(null);
   const [receiptScanSource, setReceiptScanSource] = useState<'ai' | 'manual' | null>(null);
   const [receiptDrafts, setReceiptDrafts] = useState<ReceiptScanDraftItem[] | null>(null);
-
-  // F6 Reminders optional Telegram chat id
-  const [telegramChatId, setTelegramChatId] = useState('');
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
@@ -278,7 +270,6 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
     setMaxMinutes(prefs.maxCookMinutes);
     setSelectedTools(prefs.cookingTools.length > 0 ? prefs.cookingTools : ['Satu Kompor']);
     setSelectedDiets(prefs.dietaryRestrictions);
-    setTelegramChatId(prefs.reminderChannels.telegramChatId || '');
   }, []);
 
   const loadProState = useCallback(async () => {
@@ -338,6 +329,43 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   const handleSaveOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
+    setOnboardingError(null);
+
+    const defaultServings = Number.isFinite(servings) && servings >= 1 ? Math.round(servings) : 1;
+    const minWeekly = defaultServings * 7 * 7000;
+    if (!Number.isFinite(weeklyBudget) || weeklyBudget < minWeekly) {
+      const msg = `Budget mingguan minimal ${formatIdr(minWeekly)} untuk ${defaultServings} porsi (Rp 7.000/porsi/hari).`;
+      setOnboardingError(msg);
+      showToast('error', msg);
+      return;
+    }
+    if (weeklyBudget > 10_000_000) {
+      const msg = 'Budget mingguan maksimal Rp 10.000.000.';
+      setOnboardingError(msg);
+      showToast('error', msg);
+      return;
+    }
+    if (!Number.isFinite(dineOutBudget) || dineOutBudget < 0) {
+      const msg = 'Budget makan di luar tidak boleh kurang dari Rp 0.';
+      setOnboardingError(msg);
+      showToast('error', msg);
+      return;
+    }
+    if (dineOutBudget >= weeklyBudget) {
+      const msg = 'Budget makan di luar harus lebih kecil dari total budget mingguan.';
+      setOnboardingError(msg);
+      showToast('error', msg);
+      return;
+    }
+    const remainingCook = weeklyBudget - dineOutBudget;
+    const minCook = defaultServings * 3 * 7000;
+    if (remainingCook < minCook) {
+      const msg = `Budget makan di luar terlalu besar—sisakan minimal ${formatIdr(minCook)} untuk memasak sendiri.`;
+      setOnboardingError(msg);
+      showToast('error', msg);
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       const res = await apiRequest<ProOverviewResponse>('/api/v1/pro/onboarding', {
@@ -345,7 +373,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify({
           weeklyBudgetIdr: weeklyBudget,
           dineOutBudgetIdr: dineOutBudget,
-          defaultServings: servings,
+          defaultServings,
           maxCookMinutes: maxMinutes,
           cookingTools: selectedTools,
           dietaryRestrictions: selectedDiets,
@@ -356,11 +384,14 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         proReqIdRef.current += 1;
         setOverview(res.data);
         hydrateFormFromOverview(res.data);
+        setOnboardingError(null);
         setShowOnboardingEditor(false);
         dispatchProSync();
         showToast('success', 'Profil dapur & rencana makan berhasil diperbarui dalam sekejap!');
       } else {
-        showToast('error', res.error || 'Gagal menyimpan preferensi dapur.');
+        const msg = res.error || 'Gagal menyimpan preferensi dapur.';
+        setOnboardingError(msg);
+        showToast('error', msg);
       }
     } finally {
       setIsSubmitting(false);
@@ -673,100 +704,6 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
     }
   };
 
-  const handleReminderChannelChange = async (
-    patch: Partial<{ webPush: boolean; email: boolean; telegram: boolean; telegramChatId: string }>
-  ) => {
-    if (!overview) return;
-    const nextChannels = {
-      ...overview.state.preferences.reminderChannels,
-      ...patch
-    };
-    const res = await apiRequest<{
-      success: boolean;
-      reminderChannels: ProOverviewResponse['state']['preferences']['reminderChannels'];
-      reminders: ProOverviewResponse['reminders'];
-    }>('/api/v1/pro/reminders/preferences', {
-      method: 'POST',
-      body: JSON.stringify({ reminderChannels: nextChannels })
-    });
-    if (res.ok && res.data?.success) {
-      setOverview(prev =>
-        prev
-          ? {
-              ...prev,
-              state: {
-                ...prev.state,
-                preferences: {
-                  ...prev.state.preferences,
-                  reminderChannels: res.data!.reminderChannels
-                }
-              },
-              reminders: res.data!.reminders
-            }
-          : prev
-      );
-      showToast('success', 'Preferensi pengingat (maks. 2/hari) diperbarui.');
-    } else {
-      showToast('error', res.error || 'Gagal menyimpan preferensi pengingat.');
-    }
-  };
-
-  const handleTestReminder = async () => {
-    if (isSubmitting) return;
-    setIsSubmitting(true);
-    try {
-      const res = await apiRequest<{
-        success: boolean;
-        reminders?: ProReminderItem[];
-        dispatched?: { webPush: boolean; email: boolean; telegram: boolean };
-      }>('/api/v1/pro/reminders/test', { method: 'POST' });
-      if (res.ok && res.data?.success) {
-        const fallbackReminders: ProReminderItem[] =
-          res.data.reminders && res.data.reminders.length > 0
-            ? res.data.reminders
-            : [
-                {
-                  id: `rem-test-${Date.now()}`,
-                  type: 'evening_dinner',
-                  title: 'Pengingat Dapur BEMAS',
-                  message: 'Cek rencana masak malam ini & bahan kulkas agar tetap hemat.'
-                }
-              ];
-
-        onSyncNotifications?.(fallbackReminders, { unread: true, prefixTimeLabel: 'Baru saja' });
-
-        if (
-          res.data.dispatched?.webPush &&
-          typeof window !== 'undefined' &&
-          'Notification' in window
-        ) {
-          const first = fallbackReminders[0];
-          if (window.Notification.permission === 'granted') {
-            new window.Notification(first.title, { body: first.message });
-          } else if (window.Notification.permission === 'default') {
-            void window.Notification.requestPermission().then(perm => {
-              if (perm === 'granted') {
-                new window.Notification(first.title, { body: first.message });
-              }
-            });
-          }
-        }
-
-        const first = fallbackReminders[0];
-        showToast(
-          'success',
-          `Notifikasi "${first.title}" masuk ke ikon Lonceng di pojok kanan atas!${
-            res.data.dispatched?.email ? ' Email juga dijadwalkan ke ' + currentUser?.email + '.' : ''
-          }`
-        );
-      } else {
-        showToast('error', res.error || 'Gagal mengirim tes pengingat.');
-      }
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
   const handleQuickImageInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1029,7 +966,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
             {[
               { id: 'plan' as const, label: 'Rencana & Hari Capek', icon: ChefHat },
               { id: 'pantry' as const, label: 'Belanja, Stok & Foto Struk', icon: ShoppingCart },
-              { id: 'billing' as const, label: 'Laporan Hemat & Pengingat', icon: CreditCard }
+              { id: 'billing' as const, label: 'Laporan Penghematan', icon: CreditCard }
             ].map(tab => {
               const Icon = tab.icon;
               const active = subTab === tab.id;
@@ -1186,9 +1123,11 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                   <input
                     type="number"
                     min={20000}
-                    step={5000}
                     value={weeklyBudget}
-                    onChange={e => setWeeklyBudget(Number(e.target.value))}
+                    onChange={e => {
+                      setWeeklyBudget(Number(e.target.value));
+                      setOnboardingError(null);
+                    }}
                     className="mt-1.5 w-full px-3.5 py-2.5 rounded-2xl border border-[#E8DDD2] bg-[#FAF6F0] focus:bg-white text-sm font-bold text-[#1B1411]"
                   />
                 </label>
@@ -1197,9 +1136,11 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                   <input
                     type="number"
                     min={0}
-                    step={5000}
                     value={dineOutBudget}
-                    onChange={e => setDineOutBudget(Number(e.target.value))}
+                    onChange={e => {
+                      setDineOutBudget(Number(e.target.value));
+                      setOnboardingError(null);
+                    }}
                     className="mt-1.5 w-full px-3.5 py-2.5 rounded-2xl border border-[#E8DDD2] bg-[#FAF6F0] focus:bg-white text-sm font-bold text-[#1B1411]"
                   />
                 </label>
@@ -1210,7 +1151,10 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                     min={1}
                     max={15}
                     value={servings}
-                    onChange={e => setServings(Number(e.target.value))}
+                    onChange={e => {
+                      setServings(Number(e.target.value));
+                      setOnboardingError(null);
+                    }}
                     className="mt-1.5 w-full px-3.5 py-2.5 rounded-2xl border border-[#E8DDD2] bg-[#FAF6F0] focus:bg-white text-sm font-bold text-[#1B1411]"
                   />
                 </label>
@@ -1226,6 +1170,31 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                   />
                 </label>
               </div>
+
+              {(() => {
+                const safeWeekly = Number.isFinite(weeklyBudget) ? Math.max(0, weeklyBudget) : 0;
+                const safeDineOut = Number.isFinite(dineOutBudget) ? Math.max(0, dineOutBudget) : 0;
+                const safeServings = Number.isFinite(servings) && servings > 0 ? servings : 1;
+                const cookAllocation = Math.max(0, safeWeekly - safeDineOut);
+                const perServingPerDay = Math.round(cookAllocation / (7 * safeServings));
+                return (
+                  <p className="text-xs font-medium text-[#1B5E43] bg-[#EAF4EE]/60 border border-[#CFE3D6] rounded-2xl px-4 py-2.5">
+                    Alokasi masak sendiri: <strong>{formatIdr(cookAllocation)}/minggu</strong> (~
+                    {formatIdr(perServingPerDay)}/porsi/hari) • Jatah makan luar:{' '}
+                    <strong>{formatIdr(safeDineOut)}/minggu</strong>
+                  </p>
+                );
+              })()}
+
+              {onboardingError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-2xl bg-[#FDF0EB] border border-[#F2D2C7] text-xs font-semibold text-[#B91C1C] flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{onboardingError}</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
@@ -1878,8 +1847,22 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                 </form>
               </div>
 
-              {state.pantry.filter(item => item.quantityLevel !== 'empty').length === 0 ? (
-                <p className="text-sm text-[#63564F] p-6">Belum ada bahan tercatat di kulkas Anda.</p>
+              {state.pantry.length === 0 ? (
+                <div className="p-6 text-center space-y-2 bg-[#FAF6F0]/60">
+                  <Package className="w-6 h-6 text-[#1B5E43]/75 mx-auto" />
+                  <p className="text-sm font-medium text-[#63564F] max-w-md mx-auto leading-relaxed">
+                    Stok kulkas masih kosong. Tambahkan bahan manual di atas atau unggah foto struk
+                    belanja untuk mulai memantau masa simpan.
+                  </p>
+                </div>
+              ) : state.pantry.filter(item => item.quantityLevel !== 'empty').length === 0 ? (
+                <div className="p-6 text-center space-y-2 bg-[#FAF6F0]/60">
+                  <Package className="w-6 h-6 text-[#63564F]/75 mx-auto" />
+                  <p className="text-sm text-[#63564F]">
+                    Semua bahan di kulkas tercatat habis. Tambahkan bahan baru di atas atau unggah
+                    foto struk belanja.
+                  </p>
+                </div>
               ) : (
                 <div className="divide-y divide-[#E8DDD2] max-h-80 overflow-y-auto bemas-scroll">
                   {[...state.pantry]
@@ -2293,7 +2276,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         </div>
       )}
 
-      {/* ===================== SUB-TAB 3: LAPORAN HEMAT & PENGINGAT ===================== */}
+      {/* ===================== SUB-TAB 3: LAPORAN PENGHEMATAN ===================== */}
       {overview && state && isProOrTrial && subTab === 'billing' && (
         <div className="space-y-6">
           {/* F11 Laporan Penghematan Mingguan (Single Editorial Card + 4-col Hairline KPI Strip) */}
@@ -2354,98 +2337,45 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                 </p>
               </div>
             </div>
-          </div>
 
-          {/* F6 Pengaturan Pengingat Harian */}
-          <div className="bemas-card rounded-3xl overflow-hidden">
-            <div className="p-4 sm:p-6 border-b border-[#E8DDD2] flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Bell className="w-4 h-4 text-[#D64018] shrink-0" />
-                  <h2 className="font-display text-lg font-bold text-[#1B1411]">
-                    Pengingat Dapur Harian
-                  </h2>
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#FAF6F0] border border-[#E8DDD2] text-[#63564F] text-[11px] font-bold shrink-0">
-                    Maks. 2×/hari
-                  </span>
-                </div>
-                <p className="text-xs text-[#63564F] mt-0.5">
-                  Pagi (bahan hampir kedaluwarsa) &amp; sore (rencana makan malam). Pilih kanal Web
-                  Push, Email, atau Telegram opsional.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={handleTestReminder}
-                className="px-4 py-2 rounded-full bg-[#1B1411] hover:bg-[#D64018] text-white text-xs font-bold cursor-pointer transition-colors shrink-0"
-              >
-                Tes Kirim Pengingat
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[#E8DDD2]">
-              <label className="flex items-center justify-between gap-3 p-4 cursor-pointer hover:bg-[#FAF6F0]/50">
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-[#1B1411]">Banner / Web Push</p>
-                  <p className="text-[11px] text-[#63564F]">Masuk ke Lonceng &amp; browser</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={state.preferences.reminderChannels.webPush}
-                  onChange={e => handleReminderChannelChange({ webPush: e.target.checked })}
-                  className="w-4 h-4 accent-[#1B5E43] shrink-0"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 p-4 cursor-pointer hover:bg-[#FAF6F0]/50">
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-[#1B1411]">Email Harian</p>
-                  <p className="text-[11px] text-[#63564F] truncate">Dikirim ke {currentUser.email}</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={state.preferences.reminderChannels.email}
-                  onChange={e => handleReminderChannelChange({ email: e.target.checked })}
-                  className="w-4 h-4 accent-[#1B5E43] shrink-0"
-                />
-              </label>
-              <div className="p-4 space-y-2">
-                <label className="flex items-center justify-between gap-3 cursor-pointer">
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-[#1B1411]">Telegram (Opsional)</p>
-                    <p className="text-[11px] text-[#63564F]">Jika Anda memakai Telegram</p>
+            {(() => {
+              const report = overview.weeklyReport;
+              const cookSavings =
+                report.cookSavingsVsWarungIdr ??
+                Math.max(0, report.estimatedTotalSavingsIdr - report.estimatedSavedFoodValueIdr);
+              const avgWarungPrice = report.avgWarungPricePerServingIdr ?? 19000;
+              const urgentSaved = report.urgentSavedCount ?? 0;
+              const unitValue = report.savedFoodUnitValueIdr ?? 7500;
+              return (
+                <div className="border-t border-[#E8DDD2] bg-[#FAF6F0]/65 p-5 space-y-2.5">
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#1B1411]">
+                    Rincian Perhitungan Hemat
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                    <div className="rounded-2xl bg-white border border-[#E8DDD2] px-4 py-3 flex items-center justify-between gap-2">
+                      <span className="text-[#63564F]">
+                        Hemat masak sendiri vs patokan warung (Rp{' '}
+                        {avgWarungPrice.toLocaleString('id-ID')}/porsi)
+                      </span>
+                      <strong className="text-[#1B5E43] shrink-0">{formatIdr(cookSavings)}</strong>
+                    </div>
+                    <div className="rounded-2xl bg-white border border-[#E8DDD2] px-4 py-3 flex items-center justify-between gap-2">
+                      <span className="text-[#63564F]">
+                        Bahan kedaluwarsa terselamatkan ({urgentSaved} bahan × Rp{' '}
+                        {unitValue.toLocaleString('id-ID')})
+                      </span>
+                      <strong className="text-[#1B5E43] shrink-0">
+                        {formatIdr(report.estimatedSavedFoodValueIdr)}
+                      </strong>
+                    </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={state.preferences.reminderChannels.telegram}
-                    onChange={e =>
-                      handleReminderChannelChange({ telegram: e.target.checked, telegramChatId })
-                    }
-                    className="w-4 h-4 accent-[#1B5E43] shrink-0"
-                  />
-                </label>
-                {state.preferences.reminderChannels.telegram && (
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={telegramChatId}
-                      onChange={e => setTelegramChatId(e.target.value)}
-                      placeholder="Username / Chat ID"
-                      className="flex-1 min-w-0 px-3 py-1 rounded-full border border-[#E8DDD2] text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleReminderChannelChange({ telegram: true, telegramChatId })
-                      }
-                      className="px-3 py-1 rounded-full bg-[#FDF0EB] text-[#D64018] text-xs font-bold cursor-pointer shrink-0"
-                    >
-                      Simpan
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
+                  <p className="text-[11px] text-[#63564F]">
+                    Total hemat adalah gabungan selisih biaya masak vs beli di warung dan nilai
+                    bahan hampir kedaluwarsa yang berhasil diolah.
+                  </p>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Compact Status Langganan Pro Strip (Checkout & Cancel berada di Profil) */}
@@ -2475,8 +2405,8 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
                 </span>
               </div>
               <p className="text-xs text-[#63564F]">
-                Ubah paket, perpanjang via QRIS Sandbox, atau berhenti berlangganan 1 klik melalui
-                halaman Profil.
+                Ubah paket, perpanjang via pembayaran QRIS, atau berhenti berlangganan 1 klik
+                melalui halaman Profil.
               </p>
             </div>
 

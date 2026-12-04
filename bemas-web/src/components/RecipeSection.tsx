@@ -48,6 +48,9 @@ import {
   calculateDistance,
   getStartingMealPrice,
   isValidCoordinate,
+  safeGetItem,
+  safeRemoveItem,
+  safeSetItem,
   STORAGE_KEYS,
   STORAGE_SYNC_EVENT
 } from '../services/storage';
@@ -65,6 +68,7 @@ import {
 
 const MAX_INGREDIENT_IMAGES = 6;
 const MAX_PORTION_COUNT = 500;
+export const RECIPE_STUDIO_SESSION_KEY = 'bemas_recipe_studio_session_v1';
 const DEFAULT_USER_COORDS = { lat: -1.1519, lng: 116.8617 };
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const ALLOWED_IMAGE_EXT_REGEX = /\.(jpe?g|png|webp)$/i;
@@ -249,6 +253,77 @@ const CATEGORY_OPTIONS: Array<{ label: string; value: RecipeCategoryTag }> = [
   { label: 'Sehat & Sayur', value: '🥗 Sehat & Sayur' }
 ];
 
+const VALID_CATEGORY_VALUES = new Set<RecipeCategoryTag>(CATEGORY_OPTIONS.map(opt => opt.value));
+
+interface RecipeStudioSession {
+  activeIngredients: string[];
+  recipes: Recipe[];
+  selectedRecipeId: string;
+  activeCategory: RecipeCategoryTag;
+  detectionResult: IngredientDetectionResult | null;
+  ingredientImages: GeneratedIngredientImage[];
+  activeImageId: string | null;
+}
+
+function readRecipeStudioSession(): RecipeStudioSession | null {
+  const raw = safeGetItem(RECIPE_STUDIO_SESSION_KEY, true);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<RecipeStudioSession> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+    const activeIngredients = Array.isArray(parsed.activeIngredients)
+      ? parsed.activeIngredients.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    const recipes = Array.isArray(parsed.recipes)
+      ? parsed.recipes
+          .filter(
+            (r): r is Recipe =>
+              Boolean(r && typeof r === 'object' && typeof r.id === 'string' && typeof r.title === 'string')
+          )
+          .map(ensureRecipeDetails)
+      : [];
+    const selectedRecipeId =
+      typeof parsed.selectedRecipeId === 'string' ? parsed.selectedRecipeId : '';
+    const activeCategory =
+      typeof parsed.activeCategory === 'string' &&
+      VALID_CATEGORY_VALUES.has(parsed.activeCategory as RecipeCategoryTag)
+        ? (parsed.activeCategory as RecipeCategoryTag)
+        : 'Semua Resep';
+    const detectionResult =
+      parsed.detectionResult && typeof parsed.detectionResult === 'object'
+        ? (parsed.detectionResult as IngredientDetectionResult)
+        : null;
+    const ingredientImages = Array.isArray(parsed.ingredientImages)
+      ? parsed.ingredientImages
+          .filter(
+            (img): img is GeneratedIngredientImage =>
+              Boolean(img && typeof img === 'object' && typeof img.id === 'string')
+          )
+          .map(img => ({
+            ...img,
+            imageUrl:
+              typeof img.imageUrl === 'string' && img.imageUrl.trim()
+                ? img.imageUrl
+                : FALLBACK_UPLOAD_SVG
+          }))
+      : [];
+    const activeImageId = typeof parsed.activeImageId === 'string' ? parsed.activeImageId : null;
+
+    return {
+      activeIngredients,
+      recipes,
+      selectedRecipeId,
+      activeCategory,
+      detectionResult,
+      ingredientImages,
+      activeImageId
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const RecipeSection: React.FC<RecipeSectionProps> = ({
   onGoToMap,
   onGoHome,
@@ -259,30 +334,50 @@ export const RecipeSection: React.FC<RecipeSectionProps> = ({
   initialRecipe,
   initialIngredients
 }) => {
+  const hasExplicitInitialProp =
+    Boolean(initialRecipe) || Boolean(initialIngredients && initialIngredients.length > 0);
+  const [initialSession] = useState<RecipeStudioSession | null>(() =>
+    hasExplicitInitialProp ? null : readRecipeStudioSession()
+  );
+
   // Daftar Bahan Makanan di Dapur
   const [activeIngredients, setActiveIngredients] = useState<string[]>(() =>
-    initialIngredients && initialIngredients.length > 0 ? initialIngredients : []
+    initialIngredients && initialIngredients.length > 0
+      ? initialIngredients
+      : initialSession?.activeIngredients ?? []
   );
   const [inputVal, setInputVal] = useState('');
-  const [activeCategory, setActiveCategory] = useState<RecipeCategoryTag>('Semua Resep');
+  const [activeCategory, setActiveCategory] = useState<RecipeCategoryTag>(
+    () => initialSession?.activeCategory ?? 'Semua Resep'
+  );
 
   // State Hasil Resep & Pesan Umpan Balik
   const [loading, setLoading] = useState(false);
   const [recipes, setRecipes] = useState<Recipe[]>(() =>
-    initialRecipe ? [ensureRecipeDetails(initialRecipe)] : []
+    initialRecipe
+      ? [ensureRecipeDetails(initialRecipe)]
+      : initialSession?.recipes ?? []
   );
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>(() =>
-    initialRecipe ? initialRecipe.id : ''
+    initialRecipe
+      ? initialRecipe.id
+      : initialSession?.selectedRecipeId ?? ''
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // State Unggah Foto Bahan & Deteksi Kesegaran + Resep
-  const [ingredientImages, setIngredientImages] = useState<GeneratedIngredientImage[]>([]);
-  const [activeImageId, setActiveImageId] = useState<string | null>(null);
+  const [ingredientImages, setIngredientImages] = useState<GeneratedIngredientImage[]>(
+    () => initialSession?.ingredientImages ?? []
+  );
+  const [activeImageId, setActiveImageId] = useState<string | null>(
+    () => initialSession?.activeImageId ?? null
+  );
   const [readingImages, setReadingImages] = useState(false);
   const [detectingImage, setDetectingImage] = useState(false);
-  const [detectionResult, setDetectionResult] = useState<IngredientDetectionResult | null>(null);
+  const [detectionResult, setDetectionResult] = useState<IngredientDetectionResult | null>(
+    () => initialSession?.detectionResult ?? null
+  );
   const [photoReminder, setPhotoReminder] = useState<{
     title: string;
     message: string;
@@ -297,7 +392,87 @@ export const RecipeSection: React.FC<RecipeSectionProps> = ({
   const isMountedRef = useRef(true);
   const recipeReqIdRef = useRef(0);
   const visionReqIdRef = useRef(0);
+  const prevUserRef = useRef<User | null | undefined>(currentUser);
   const [storageSyncTick, setStorageSyncTick] = useState(0);
+
+  // Bersihkan sesi studio resep saat pengguna logout (transisi non-null -> null)
+  useEffect(() => {
+    const prevUser = prevUserRef.current;
+    prevUserRef.current = currentUser;
+    if (prevUser && !currentUser) {
+      safeRemoveItem(RECIPE_STUDIO_SESSION_KEY, true);
+      setActiveIngredients([]);
+      setRecipes([]);
+      setSelectedRecipeId('');
+      setActiveCategory('Semua Resep');
+      setDetectionResult(null);
+      setIngredientImages([]);
+      setActiveImageId(null);
+    }
+  }, [currentUser]);
+
+  // Persist state studio resep ke sessionStorage agar tetap terjaga saat pindah halaman
+  useEffect(() => {
+    const hasState =
+      activeIngredients.length > 0 ||
+      recipes.length > 0 ||
+      Boolean(selectedRecipeId) ||
+      activeCategory !== 'Semua Resep' ||
+      Boolean(detectionResult) ||
+      ingredientImages.length > 0;
+
+    if (!hasState) {
+      safeRemoveItem(RECIPE_STUDIO_SESSION_KEY, true);
+      return;
+    }
+
+    const fullPayload: RecipeStudioSession = {
+      activeIngredients,
+      recipes,
+      selectedRecipeId,
+      activeCategory,
+      detectionResult,
+      ingredientImages,
+      activeImageId
+    };
+
+    const savedFull = safeSetItem(RECIPE_STUDIO_SESSION_KEY, JSON.stringify(fullPayload), true);
+    if (!savedFull) {
+      // Guard QuotaExceededError: hapus pratinjau base64 besar terlebih dahulu
+      const lightImages = ingredientImages.map(img => ({
+        ...img,
+        imageUrl: img.imageUrl.startsWith('data:') && img.imageUrl.length > 2048 ? '' : img.imageUrl
+      }));
+      const savedLight = safeSetItem(
+        RECIPE_STUDIO_SESSION_KEY,
+        JSON.stringify({ ...fullPayload, ingredientImages: lightImages }),
+        true
+      );
+      if (!savedLight) {
+        safeSetItem(
+          RECIPE_STUDIO_SESSION_KEY,
+          JSON.stringify({
+            activeIngredients,
+            recipes,
+            selectedRecipeId,
+            activeCategory,
+            detectionResult: null,
+            ingredientImages: [],
+            activeImageId: null
+          } satisfies RecipeStudioSession),
+          true
+        );
+      }
+    }
+  }, [
+    activeIngredients,
+    recipes,
+    selectedRecipeId,
+    activeCategory,
+    detectionResult,
+    ingredientImages,
+    activeImageId
+  ]);
 
 // State Favorit (FR-05 / UC-05)
 const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
@@ -589,6 +764,11 @@ useEffect(() => {
     if (next.length === 0) {
       setRecipes([]);
       setSelectedRecipeId('');
+      setActiveCategory('Semua Resep');
+      setDetectionResult(null);
+      setIngredientImages([]);
+      setActiveImageId(null);
+      safeRemoveItem(RECIPE_STUDIO_SESSION_KEY, true);
     }
   };
 
@@ -597,6 +777,11 @@ useEffect(() => {
     setActiveIngredients([]);
     setRecipes([]);
     setSelectedRecipeId('');
+    setActiveCategory('Semua Resep');
+    setDetectionResult(null);
+    setIngredientImages([]);
+    setActiveImageId(null);
+    safeRemoveItem(RECIPE_STUDIO_SESSION_KEY, true);
   };
 
   const handleGenerate = async () => {
@@ -1280,7 +1465,7 @@ useEffect(() => {
       )}
 
       {/* Breadcrumbs */}
-      <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-[#63564F] font-medium">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 px-6 sm:px-8 text-xs text-[#63564F] font-medium">
         <button
           type="button"
           onClick={onGoHome}
@@ -2314,11 +2499,15 @@ useEffect(() => {
                           >
                             {item.name}
                           </span>
-                          {inPantry && (
+                          {inPantry ? (
                             <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-[#EAF4EE] border border-[#CFE3D6] text-[#1B5E43] shrink-0">
                               Ada
                             </span>
-                          )}
+                          ) : item.isMain === false ? (
+                            <span className="text-[9px] font-semibold px-2 py-0.5 rounded-full bg-[#FAF6F0] border border-[#E8DDD2] text-[#63564F] shrink-0">
+                              Bumbu Dasar
+                            </span>
+                          ) : null}
                         </div>
                         <span
                           className={`text-[11px] font-semibold shrink-0 text-right ${
@@ -2610,6 +2799,7 @@ useEffect(() => {
                         </p>
                         <button
                           type="button"
+                          aria-label={`Lihat Resep Ini: ${sec.title}`}
                           onClick={() => selectRecipeAndResetPortions(sec)}
                           className="mt-1 text-[11px] font-bold text-[#1B5E43] hover:underline cursor-pointer inline-flex items-center gap-1"
                         >

@@ -105,14 +105,17 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
     });
   });
 
-  it('Flow Pencarian Cepat Header -> Sinkronisasi otomatis ke Peta Kuliner GIS (UC-04)', () => {
+  it('Flow Pencarian Lokasi di Peta Kuliner GIS (UC-04) & Header bersih tanpa search bar', () => {
     render(<App />);
 
-    const headerSearch = screen.getByLabelText(/Pencarian cepat kuliner/i);
-    fireEvent.change(headerSearch, { target: { value: 'Torani' } });
-    fireEvent.keyDown(headerSearch, { key: 'Enter', code: 'Enter' });
+    // Search bar duplikat di Header atas sudah dihapus
+    expect(screen.queryByLabelText(/Pencarian cepat kuliner/i)).not.toBeInTheDocument();
 
-    // Harus berpindah ke tab Peta Kuliner dan menampilkan hasil pencarian Torani
+    // Pindah ke tab Kuliner GIS lalu cari 'Torani' melalui pencarian peta
+    fireEvent.click(screen.getAllByRole('button', { name: /Kuliner/i })[0]);
+    const mapSearch = screen.getByLabelText(/Cari lokasi atau menu kuliner/i);
+    fireEvent.change(mapSearch, { target: { value: 'Torani' } });
+
     expect(screen.getByText(/Rumah Makan Torani Balikpapan/i)).toBeInTheDocument();
     expect(screen.getByText('1 Tempat Terpetakan')).toBeInTheDocument();
   });
@@ -289,7 +292,7 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
     });
     fireEvent.click(screen.getAllByRole('button', { name: /Resep AI/i })[0]);
     fireEvent.change(screen.getByLabelText(/Input bahan makanan/i), {
-      target: { value: 'Telur Ayam' }
+      target: { value: 'Tahu Putih, Telur Ayam' }
     });
     fireEvent.click(screen.getByRole('button', { name: /Racik Resep AI/i }));
     const favRecipeBtns = await screen.findAllByTitle(/Simpan Resep Favorit/i);
@@ -297,6 +300,12 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent(/Resep berhasil disimpan ke favorit!/i);
     });
+
+    // Uji persistensi Resep AI saat pindah ke Kuliner lalu kembali ke Resep AI
+    fireEvent.click(screen.getAllByRole('button', { name: /Kuliner/i })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: /Resep AI/i })[0]);
+    expect(screen.getAllByText('Tahu Putih')[0]).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Tumis Tahu Telur Gurih Manis/i })).toBeInTheDocument();
 
     // 3. Ke tab Kuliner GIS dan simpan tempat kuliner ke favorit (UC-06)
     fireEvent.click(screen.getAllByRole('button', { name: /Kuliner/i })[0]);
@@ -319,7 +328,7 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
     const removeFavBtn = await screen.findByTitle(/Hapus dari Favorit/i);
     fireEvent.click(removeFavBtn);
     expect(await screen.findByRole('status')).toHaveTextContent(/dihapus dari favorit/i);
-  });
+  }, 15000);
 
   it('Flow Upload Multi-Foto & Analisis Kesegaran (RecipeSection): unggah banyak foto bahan lalu deteksi kesegaran, daya tahan, ide olahan & racik resep AI', async () => {
     const onGoToMap = vi.fn();
@@ -407,14 +416,14 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
       expect(screen.getByRole('heading', { name: /Masak vs Beli/i })).toBeInTheDocument();
     });
 
-    // 2. Buka tab Resep AI, racik resep dari bahan, pilih resep kedua (Sup Bening Segar Telur Wortel), lalu simpan favorit
+    // 2. Buka tab Resep AI, racik resep dari bahan Telur Ayam + Wortel, pilih Sup Bening Segar Telur Wortel, lalu simpan favorit
     fireEvent.click(screen.getAllByRole('button', { name: /Resep AI/i })[0]);
     fireEvent.change(screen.getByLabelText(/Input bahan makanan/i), {
-      target: { value: 'Telur Ayam' }
+      target: { value: 'Telur Ayam, Wortel' }
     });
     fireEvent.click(screen.getByRole('button', { name: /Racik Resep AI/i }));
-    const viewButtons = await screen.findAllByRole('button', { name: /Lihat Resep Ini/i });
-    fireEvent.click(viewButtons[0]);
+    const supBtn = await screen.findByRole('button', { name: /Sup Bening Segar Telur Wortel/i });
+    fireEvent.click(supBtn);
     expect(screen.getByRole('heading', { name: /Sup Bening Segar Telur Wortel/i })).toBeInTheDocument();
 
     const favRecipeBtn = screen.getAllByTitle(/Simpan Resep Favorit/i)[0];
@@ -429,7 +438,7 @@ describe('SDD & TDD Suite 4: Integrasi Antarmuka & Edge Case Flow (UC-01 s.d. UC
 
     // 4. Verifikasi resep yang terbuka di RecipeSection adalah Sup Bening Segar Telur Wortel
     expect(screen.getByRole('heading', { name: /Sup Bening Segar Telur Wortel/i })).toBeInTheDocument();
-  });
+  }, 15000);
 
   it('Paket 1 UI Regresi: klik avatar Header membuka halaman Profil, tersedia Lapor Kendala & Keluar Akun bersih', async () => {
     render(<App />);

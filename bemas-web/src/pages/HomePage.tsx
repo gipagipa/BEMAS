@@ -22,6 +22,7 @@ import {
   escapeHtml,
   getStartingMealPrice as getSharedStartingMealPrice,
   isValidCoordinate,
+  safeGetItem,
   STORAGE_SYNC_EVENT
 } from '../services/storage';
 import { CURATED_RECIPES } from '../services/gemini';
@@ -82,6 +83,16 @@ function getIndonesianGreeting(hour = new Date().getHours()): {
 
 function getStartingMealPrice(place: CulinaryPlace): number {
   return getSharedStartingMealPrice(place) ?? 15000;
+}
+
+const MEAL_BUDGET_KEY = 'bemas_meal_budget_idr';
+
+function readStoredMealBudget(): number | null {
+  const raw = safeGetItem(MEAL_BUDGET_KEY);
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 8000 || parsed > 250000) return null;
+  return Math.round(parsed);
 }
 
 function formatRupiah(amount: number): string {
@@ -152,6 +163,9 @@ export const HomePage: React.FC<HomePageProps> = ({
 
   const greetingInfo = useMemo(() => getIndonesianGreeting(), []);
   const [allPlaces, setAllPlaces] = useState<CulinaryPlace[]>(() => INITIAL_PLACES);
+  const [userMealBudgetIdr, setUserMealBudgetIdr] = useState<number | null>(() =>
+    readStoredMealBudget()
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -167,11 +181,21 @@ export const HomePage: React.FC<HomePageProps> = ({
       if (!scope || scope === 'places' || scope === 'all') {
         void loadPlaces();
       }
+      if (!scope || scope === 'budget' || scope === 'all') {
+        setUserMealBudgetIdr(readStoredMealBudget());
+      }
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === MEAL_BUDGET_KEY) {
+        setUserMealBudgetIdr(readStoredMealBudget());
+      }
     };
     window.addEventListener(STORAGE_SYNC_EVENT, handleSync);
+    window.addEventListener('storage', handleStorage);
     return () => {
       cancelled = true;
       window.removeEventListener(STORAGE_SYNC_EVENT, handleSync);
+      window.removeEventListener('storage', handleStorage);
     };
   }, []);
 
@@ -203,10 +227,19 @@ export const HomePage: React.FC<HomePageProps> = ({
   const estimatedHomeCost = 8000;
 
   const comparisonSpotEntry = useMemo(() => {
+    const budgetMatched =
+      userMealBudgetIdr !== null
+        ? placesWithMetrics.filter(item => item.startingPrice <= userMealBudgetIdr)
+        : [];
     const affordableNearby = placesWithMetrics.filter(
       item => item.place.priceRange === 'Murah'
     );
-    const pool = affordableNearby.length > 0 ? affordableNearby : placesWithMetrics;
+    const pool =
+      budgetMatched.length > 0
+        ? budgetMatched
+        : affordableNearby.length > 0
+        ? affordableNearby
+        : placesWithMetrics;
 
     if (comparePriority === 'cheapest') {
       return [...pool].sort(
@@ -215,7 +248,7 @@ export const HomePage: React.FC<HomePageProps> = ({
     }
 
     return pool[0];
-  }, [placesWithMetrics, comparePriority]);
+  }, [placesWithMetrics, comparePriority, userMealBudgetIdr]);
 
   const curatedRecipeCards = useMemo(() => {
     const seenUrls = new Set<string>();
@@ -584,13 +617,20 @@ export const HomePage: React.FC<HomePageProps> = ({
               <Scale className="w-4 h-4" />
             </span>
             <div>
-              <span
-                className={`block text-[10px] font-bold uppercase tracking-[0.14em] ${
-                  verdictWinner === 'MASAK' ? 'text-[#1B5E43]' : 'text-[#D64018]'
-                }`}
-              >
-                Rekomendasi BEMAS
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`text-[10px] font-bold uppercase tracking-[0.14em] ${
+                    verdictWinner === 'MASAK' ? 'text-[#1B5E43]' : 'text-[#D64018]'
+                  }`}
+                >
+                  Rekomendasi BEMAS
+                </span>
+                {userMealBudgetIdr !== null && (
+                  <span className="px-2.5 py-0.5 rounded-full bg-white border border-[#E8DDD2] text-[10px] font-bold text-[#1B1411]">
+                    Target Budget: {formatRupiah(userMealBudgetIdr)}/porsi
+                  </span>
+                )}
+              </div>
               <p className="text-xs sm:text-sm text-[#4A3F3A] leading-relaxed mt-0.5">
                 {verdictWinner === 'MASAK' ? (
                   <span>
@@ -598,7 +638,10 @@ export const HomePage: React.FC<HomePageProps> = ({
                     <strong className="font-display font-bold text-[#1B5E43]">
                       {formatRupiah(savingsAmount)}/porsi
                     </strong>{' '}
-                    dengan estimasi siap dalam {featuredHomeRecipe.prepTime}.
+                    dengan estimasi siap dalam {featuredHomeRecipe.prepTime}
+                    {userMealBudgetIdr !== null &&
+                      ` (sisa ${formatRupiah(Math.max(0, userMealBudgetIdr - estimatedHomeCost))} dari budget)`}
+                    .
                   </span>
                 ) : (
                   <span>
@@ -608,7 +651,11 @@ export const HomePage: React.FC<HomePageProps> = ({
                         ? `${comparisonSpotEntry.distanceKm.toFixed(1)} km`
                         : 'dekat lokasi'}
                     </strong>{' '}
-                    tanpa perlu persiapan bahan.
+                    {userMealBudgetIdr !== null && comparisonSpotEntry
+                      ? comparisonSpotEntry.startingPrice <= userMealBudgetIdr
+                        ? `dan masih masuk target budget ${formatRupiah(userMealBudgetIdr)}/porsi.`
+                        : `mulai ${formatRupiah(comparisonSpotEntry.startingPrice)} (di atas target ${formatRupiah(userMealBudgetIdr)}/porsi).`
+                      : 'tanpa perlu persiapan bahan.'}
                   </span>
                 )}
               </p>
@@ -694,7 +741,11 @@ export const HomePage: React.FC<HomePageProps> = ({
               <p className="text-base font-extrabold text-[#1B1411]">
                 Hemat ~{formatRupiah(savingsAmount)}
               </p>
-              <p className="text-[11px] text-[#1B5E43] font-semibold">jika masak sendiri</p>
+              <p className="text-[11px] text-[#1B5E43] font-semibold">
+                {userMealBudgetIdr !== null
+                  ? `vs target ${formatRupiah(userMealBudgetIdr)}/porsi`
+                  : 'jika masak sendiri'}
+              </p>
             </div>
           </div>
 

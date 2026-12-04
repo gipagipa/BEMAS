@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { CulinaryPlace, IssueReport, Recipe, User } from '../types';
 import { apiRequest } from '../services/apiClient';
-import { safeGetItem, safeSetItem } from '../services/storage';
+import { safeGetItem, safeSetItem, notifyStorageSync } from '../services/storage';
 import { SubscriptionSection } from '../components/SubscriptionSection';
 
 const MEAL_BUDGET_KEY = 'bemas_meal_budget_idr';
@@ -57,8 +57,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
   const [budgetIdr, setBudgetIdr] = useState<number>(() => {
     const raw = Number(safeGetItem(MEAL_BUDGET_KEY) || 18000);
-    return Number.isFinite(raw) && raw >= 5000 ? raw : 18000;
+    return Number.isFinite(raw) && raw >= 8000 ? raw : 18000;
   });
+  const [customBudgetInput, setCustomBudgetInput] = useState<string>(() => {
+    const raw = Number(safeGetItem(MEAL_BUDGET_KEY) || 18000);
+    return String(Number.isFinite(raw) && raw >= 8000 ? raw : 18000);
+  });
+  const [budgetError, setBudgetError] = useState<string | null>(null);
   const [budgetSaved, setBudgetSaved] = useState(false);
   const budgetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -166,7 +171,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
   const handleSelectBudget = (val: number) => {
     setBudgetIdr(val);
+    setCustomBudgetInput(String(val));
+    setBudgetError(null);
     safeSetItem(MEAL_BUDGET_KEY, String(val));
+    notifyStorageSync('budget');
     setBudgetSaved(true);
     if (budgetTimerRef.current) clearTimeout(budgetTimerRef.current);
     budgetTimerRef.current = setTimeout(() => {
@@ -175,10 +183,20 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     }, 2000);
   };
 
+  const handleApplyCustomBudget = () => {
+    const parsed = Number(customBudgetInput);
+    if (!Number.isFinite(parsed) || parsed < 8000 || parsed > 250000) {
+      setBudgetSaved(false);
+      setBudgetError('Target budget harus antara Rp 8.000 – Rp 250.000/porsi.');
+      return;
+    }
+    handleSelectBudget(Math.round(parsed));
+  };
+
   return (
     <div className="space-y-6 pb-20 max-w-5xl mx-auto animate-bemas-up">
       {/* Breadcrumb */}
-      <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-[#63564F] font-medium">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 px-6 sm:px-9 text-xs text-[#63564F] font-medium">
         <button
           type="button"
           onClick={onGoHome}
@@ -347,7 +365,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     Rp {new Intl.NumberFormat('id-ID').format(budgetIdr)}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {[12000, 18000, 25000, 35000].map(val => (
                     <button
                       key={val}
@@ -362,7 +380,40 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       Rp {new Intl.NumberFormat('id-ID').format(val)}
                     </button>
                   ))}
+                  <div className="inline-flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={8000}
+                      max={250000}
+                      aria-label="Nominal budget makan per porsi"
+                      value={customBudgetInput}
+                      onChange={e => {
+                        setCustomBudgetInput(e.target.value);
+                        setBudgetError(null);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyCustomBudget();
+                        }
+                      }}
+                      placeholder="Nominal lain"
+                      className="w-28 bg-[#FAF6F0] border border-[#E8DDD2] rounded-full px-3 py-1 text-[11px] font-bold text-[#1B1411] focus:outline-hidden focus:border-[#D64018] focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyCustomBudget}
+                      className="px-3.5 py-1.5 rounded-full bg-[#1B1411] hover:bg-[#D64018] text-white text-[11px] font-bold cursor-pointer transition-colors"
+                    >
+                      Terapkan
+                    </button>
+                  </div>
                 </div>
+                {budgetError && (
+                  <p role="alert" className="text-[11px] text-[#B91C1C] font-semibold">
+                    {budgetError}
+                  </p>
+                )}
                 {budgetSaved && (
                   <p className="text-[11px] text-[#1B5E43] font-semibold">
                     Preferensi budget makan disimpan.

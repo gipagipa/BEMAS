@@ -64,6 +64,122 @@ const SegmentProgressBar: React.FC<{ filled: number; accent: 'green' | 'orange' 
   );
 };
 
+const QR_MATRIX_SIZE = 25;
+const QR_QUIET_ZONE = 2;
+
+function isFinderCell(row: number, col: number): { inZone: boolean; dark: boolean } {
+  const corners: Array<[number, number]> = [
+    [0, 0],
+    [0, QR_MATRIX_SIZE - 7],
+    [QR_MATRIX_SIZE - 7, 0]
+  ];
+  for (const [r0, c0] of corners) {
+    const dr = row - r0;
+    const dc = col - c0;
+    if (dr >= -1 && dr <= 7 && dc >= -1 && dc <= 7) {
+      if (dr < 0 || dr > 6 || dc < 0 || dc > 6) {
+        return { inZone: true, dark: false };
+      }
+      const isOuter = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+      const isInnerCenter = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+      return { inZone: true, dark: isOuter || isInnerCenter };
+    }
+  }
+  return { inZone: false, dark: false };
+}
+
+function buildQrisMatrix(code: string): boolean[][] {
+  let seed = 2166136261;
+  const input = code || 'BEMAS-QRIS-DEFAULT';
+  for (let i = 0; i < input.length; i++) {
+    seed ^= input.charCodeAt(i);
+    seed = Math.imul(seed, 16777619);
+  }
+  const nextBit = (r: number, c: number): boolean => {
+    seed ^= (r * 31 + c * 17 + 0x9e3779b9) >>> 0;
+    seed = Math.imul(seed ^ (seed >>> 15), 2246822519);
+    seed = Math.imul(seed ^ (seed >>> 13), 3266489917);
+    return ((seed >>> 24) & 1) === 1;
+  };
+
+  const matrix: boolean[][] = [];
+  for (let r = 0; r < QR_MATRIX_SIZE; r++) {
+    const rowArr: boolean[] = [];
+    for (let c = 0; c < QR_MATRIX_SIZE; c++) {
+      const finder = isFinderCell(r, c);
+      if (finder.inZone) {
+        rowArr.push(finder.dark);
+        continue;
+      }
+      // Clear center area for QRIS badge
+      if (r >= 10 && r <= 14 && c >= 8 && c <= 16) {
+        rowArr.push(false);
+        continue;
+      }
+      // Timing patterns
+      if (r === 6 || c === 6) {
+        rowArr.push((r + c) % 2 === 0);
+        continue;
+      }
+      rowArr.push(nextBit(r, c));
+    }
+    matrix.push(rowArr);
+  }
+  return matrix;
+}
+
+const QrisMatrixSvg: React.FC<{ qrisCode: string }> = ({ qrisCode }) => {
+  const matrix = React.useMemo(() => buildQrisMatrix(qrisCode), [qrisCode]);
+  const totalDim = QR_MATRIX_SIZE + QR_QUIET_ZONE * 2;
+
+  return (
+    <svg
+      viewBox={`0 0 ${totalDim} ${totalDim}`}
+      role="img"
+      aria-label={`Kode QR Pembayaran QRIS (${qrisCode})`}
+      className="w-44 h-44 rounded-xl border border-[#E8DDD2] bg-white p-1.5 shadow-2xs"
+    >
+      <rect x={0} y={0} width={totalDim} height={totalDim} fill="#FFFFFF" />
+      {matrix.map((row, r) =>
+        row.map((isDark, c) =>
+          isDark ? (
+            <rect
+              key={`${r}-${c}`}
+              x={c + QR_QUIET_ZONE}
+              y={r + QR_QUIET_ZONE}
+              width={1}
+              height={1}
+              fill="#1B1411"
+            />
+          ) : null
+        )
+      )}
+      <rect
+        x={QR_QUIET_ZONE + 8.2}
+        y={QR_QUIET_ZONE + 10.2}
+        width={8.6}
+        height={4.6}
+        rx={0.9}
+        fill="#FFFFFF"
+        stroke="#E8DDD2"
+        strokeWidth={0.25}
+      />
+      <text
+        x={totalDim / 2}
+        y={QR_QUIET_ZONE + 13.15}
+        textAnchor="middle"
+        fontSize="2.2"
+        fontWeight="800"
+        fontFamily="system-ui, -apple-system, sans-serif"
+        fill="#D64018"
+        letterSpacing="0.18"
+      >
+        QRIS
+      </text>
+    </svg>
+  );
+};
+
 export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
   currentUser,
   onNavigateToPro,
@@ -73,7 +189,11 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingTx, setPendingTx] = useState<PaymentTransaction | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(900);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [proActivatedBanner, setProActivatedBanner] = useState<{ packageLabel: string } | null>(
+    null
+  );
   const [isComparisonOpen, setIsComparisonOpen] = useState(true);
   const isDispatchingSyncRef = useRef(false);
   const isMountedRef = useRef(true);
@@ -85,6 +205,19 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
       isMountedRef.current = false;
       subReqIdRef.current += 1;
     };
+  }, []);
+
+  const dispatchProActivated = useCallback((planTier: string, packageLabel: string) => {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+    if (typeof CustomEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent('bemas-pro-activated', {
+          detail: { planTier, packageLabel }
+        })
+      );
+    } else {
+      window.dispatchEvent(new Event('bemas-pro-activated'));
+    }
   }, []);
 
   const dispatchProSync = useCallback(() => {
@@ -115,6 +248,8 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
     setIsLoading(false);
     if (res.ok && res.data?.success) {
       setOverview(res.data);
+      const activePending = res.data.transactions.find(t => t.status === 'pending') || null;
+      setPendingTx(activePending);
     }
   }, [currentUser]);
 
@@ -164,11 +299,13 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
         subReqIdRef.current += 1;
         setOverview(res.data);
         setPendingTx(null);
+        setProActivatedBanner({ packageLabel: 'Trial 7 Hari Gratis' });
         setFeedback({
           tone: 'ok',
           text: 'Trial 7 Hari BEMAS Pro aktif! Semua fitur Rencana Makan sekarang terbuka.'
         });
         dispatchProSync();
+        dispatchProActivated(res.data.state.planTier, 'Trial 7 Hari Gratis');
       } else {
         setFeedback({
           tone: 'err',
@@ -201,7 +338,7 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
       } else {
         setFeedback({
           tone: 'err',
-          text: res.error || 'Gagal membuat pembayaran QRIS Sandbox.'
+          text: res.error || 'Gagal membuat tagihan QRIS.'
         });
       }
     } finally {
@@ -209,31 +346,147 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
     }
   };
 
-  const handleConfirmSandboxPayment = async () => {
-    if (!pendingTx || isSubmitting) return;
-    subReqIdRef.current += 1;
-    setFeedback(null);
-    setIsSubmitting(true);
-    try {
-      const res = await apiRequest<ProOverviewResponse>('/api/v1/pro/subscriptions/confirm-sandbox', {
-        method: 'POST',
-        body: JSON.stringify({ transactionId: pendingTx.id })
+  const activateProFromPaidTx = useCallback(
+    (paidTx: PaymentTransaction, nextOverview?: ProOverviewResponse | null) => {
+      const paidPackageLabel =
+        paidTx.packageId === 'semester_59k'
+          ? 'BEMAS Pro Semester (6 Bulan)'
+          : 'BEMAS Pro Bulanan (30 Hari)';
+      subReqIdRef.current += 1;
+      if (nextOverview) {
+        setOverview(nextOverview);
+      } else {
+        void loadProState();
+      }
+      setPendingTx(null);
+      setProActivatedBanner({ packageLabel: paidPackageLabel });
+      setFeedback({
+        tone: 'ok',
+        text: 'Pembayaran QRIS diterima! BEMAS Pro Anda langsung aktif.'
       });
-      if (res.ok && res.data?.success) {
-        subReqIdRef.current += 1;
-        setOverview(res.data);
+      dispatchProSync();
+      dispatchProActivated(nextOverview?.state.planTier || 'pro', paidPackageLabel);
+    },
+    [dispatchProActivated, dispatchProSync, loadProState]
+  );
+
+  // Hitung mundur & polling otomatis status pembayaran QRIS tanpa tombol konfirmasi manual
+  useEffect(() => {
+    if (!pendingTx || pendingTx.status !== 'pending' || !currentUser) return;
+
+    const createdMs = Date.parse(pendingTx.createdAt);
+    const expiresMs = (Number.isFinite(createdMs) ? createdMs : Date.now()) + 15 * 60 * 1000;
+    let cancelled = false;
+    let expiryHandled = false;
+
+    const pollStatus = async (): Promise<PaymentTransaction['status'] | null> => {
+      const res = await apiRequest<{
+        success?: boolean;
+        transaction?: PaymentTransaction;
+        overview?: ProOverviewResponse;
+      }>(`/api/v1/pro/subscriptions/transactions/${encodeURIComponent(pendingTx.id)}`);
+      if (cancelled || !isMountedRef.current || !res.ok || !res.data?.transaction) return null;
+
+      const latestTx = res.data.transaction;
+      if (latestTx.status === 'paid') {
+        activateProFromPaidTx(latestTx, res.data.overview ?? null);
+      } else if (
+        latestTx.status === 'failed' ||
+        latestTx.status === 'cancelled' ||
+        latestTx.status === 'expired'
+      ) {
         setPendingTx(null);
         setFeedback({
-          tone: 'ok',
-          text: 'Pembayaran QRIS Sandbox terkonfirmasi! BEMAS Pro Anda langsung aktif.'
-        });
-        dispatchProSync();
-      } else {
-        setFeedback({
           tone: 'err',
-          text: res.error || 'Gagal mengonfirmasi pembayaran QRIS Sandbox.'
+          text:
+            latestTx.status === 'cancelled'
+              ? 'Tagihan pembayaran QRIS telah dibatalkan.'
+              : latestTx.status === 'expired'
+              ? 'Tagihan QRIS telah kedaluwarsa (batas 15 menit). Silakan buat tagihan baru.'
+              : 'Pembayaran QRIS gagal diproses. Silakan buat tagihan baru.'
+        });
+        void loadProState();
+      }
+      return latestTx.status;
+    };
+
+    const syncRemaining = () => {
+      const rem = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+      setRemainingSeconds(rem);
+      if (rem <= 0 && !expiryHandled) {
+        expiryHandled = true;
+        window.clearInterval(countdownTimer);
+        window.clearInterval(pollTimer);
+        void pollStatus().then(latestStatus => {
+          if (cancelled || !isMountedRef.current) return;
+          if (!latestStatus || latestStatus === 'pending') {
+            setPendingTx(null);
+            setFeedback({
+              tone: 'err',
+              text: 'Tagihan QRIS telah kedaluwarsa (batas 15 menit). Silakan buat tagihan baru.'
+            });
+            void loadProState();
+          }
         });
       }
+    };
+
+    const countdownTimer = window.setInterval(syncRemaining, 1000);
+    const pollTimer = window.setInterval(() => {
+      void pollStatus();
+    }, 2500);
+    syncRemaining();
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(countdownTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [activateProFromPaidTx, currentUser, loadProState, pendingTx]);
+
+  const handleCancelPendingTx = async () => {
+    if (!pendingTx || isSubmitting) return;
+    const txId = pendingTx.id;
+    setIsSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ success?: boolean; transaction?: PaymentTransaction }>(
+        `/api/v1/pro/subscriptions/transactions/${encodeURIComponent(txId)}/cancel`,
+        { method: 'POST' }
+      );
+      if (res.ok) {
+        setPendingTx(null);
+        await loadProState();
+        setFeedback({
+          tone: 'ok',
+          text: 'Tagihan QRIS dibatalkan. Anda dapat memilih paket lain kapan saja.'
+        });
+        return;
+      }
+
+      if (res.status === 409) {
+        const latestRes = await apiRequest<{
+          success?: boolean;
+          transaction?: PaymentTransaction;
+          overview?: ProOverviewResponse;
+        }>(`/api/v1/pro/subscriptions/transactions/${encodeURIComponent(txId)}`);
+        if (latestRes.ok && latestRes.data?.transaction?.status === 'paid') {
+          activateProFromPaidTx(latestRes.data.transaction, latestRes.data.overview ?? null);
+          return;
+        }
+        setPendingTx(null);
+        await loadProState();
+        setFeedback({
+          tone: 'err',
+          text: res.error || 'Tagihan sudah diproses sebelumnya.'
+        });
+        return;
+      }
+
+      setFeedback({
+        tone: 'err',
+        text: res.error || 'Gagal membatalkan tagihan QRIS. Silakan coba lagi.'
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -252,6 +505,7 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
         subReqIdRef.current += 1;
         setOverview(res.data);
         setPendingTx(null);
+        setProActivatedBanner(null);
         setFeedback({
           tone: 'ok',
           text: 'Langganan dihentikan dalam 1 klik tanpa penalti atau biaya tersembunyi.'
@@ -294,14 +548,16 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
             >
               {state?.planTier === 'pro' ? (
                 <>
-                  <Crown className="w-3.5 h-3.5" /> BEMAS Pro Aktif
+                  <Crown className="w-3.5 h-3.5" />
+                  <span>BEMAS Pro Aktif</span>
                 </>
               ) : state?.planTier === 'trial' ? (
                 <>
-                  <Sparkles className="w-3.5 h-3.5" /> Trial Pro ({remainingTrialDays} hari tersisa)
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{`Trial Pro (${remainingTrialDays} hari tersisa)`}</span>
                 </>
               ) : (
-                <>Gratis</>
+                <span>Gratis</span>
               )}
             </span>
 
@@ -361,6 +617,40 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
             <AlertCircle className="w-4 h-4 shrink-0" />
           )}
           <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Post-Subscription Pro Welcome Banner */}
+      {proActivatedBanner && isProOrTrial && (
+        <div
+          role="status"
+          className="rounded-3xl border-2 border-[#1B5E43] bg-gradient-to-r from-[#EAF4EE] via-[#F4FAF6] to-white p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm"
+        >
+          <div className="flex items-start gap-3.5 min-w-0">
+            <span className="w-10 h-10 rounded-2xl bg-[#1B5E43] text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Crown className="w-5 h-5" />
+            </span>
+            <div className="space-y-1 min-w-0">
+              <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-[#1B5E43] bg-white border border-[#CFE3D6] px-2.5 py-0.5 rounded-full">
+                {proActivatedBanner.packageLabel}
+              </span>
+              <h3 className="font-display text-base sm:text-lg font-extrabold text-[#1B1411]">
+                Selamat! Akun BEMAS Pro Anda Sudah Aktif
+              </h3>
+              <p className="text-xs text-[#4A3F3A] leading-relaxed">
+                Semua fitur Meal Plan 7 Hari, Stok Kulkas, &amp; Scan Struk AI sekarang siap digunakan.
+              </p>
+            </div>
+          </div>
+          {onNavigateToPro && (
+            <button
+              type="button"
+              onClick={onNavigateToPro}
+              className="px-5 py-2.5 rounded-full bg-[#1B5E43] hover:bg-[#144733] text-white text-xs font-bold cursor-pointer transition-colors shadow-xs shrink-0"
+            >
+              Mulai Gunakan Fitur Pro →
+            </button>
+          )}
         </div>
       )}
 
@@ -428,18 +718,18 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
               type="button"
               disabled={
                 isSubmitting ||
-                Boolean(currentUser && (state?.trialUsed || state?.planTier !== 'free'))
+                Boolean(currentUser && state && (state.trialUsed || state.planTier !== 'free'))
               }
               onClick={handleStartTrial}
               className="w-full py-2.5 px-4 rounded-full bg-white hover:bg-[#FAF6F0] border border-[#1B5E43] text-[#1B5E43] text-xs font-bold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {!currentUser
-                ? 'Masuk untuk Trial 7 Hari Gratis'
+                ? 'Masuk untuk Coba Gratis 7 Hari'
                 : state?.trialUsed
                 ? 'Trial Sudah Digunakan'
                 : state && state.planTier !== 'free'
                 ? 'Sudah Pro/Trial'
-                : 'Aktifkan Trial 7 Hari Gratis'}
+                : 'Coba Gratis 7 Hari'}
             </button>
           </div>
         </article>
@@ -511,7 +801,7 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
               onClick={() => handleStartCheckout('monthly_15k')}
               className="w-full py-2.5 px-4 rounded-full bg-[#1B5E43] hover:bg-[#144733] text-white text-xs font-bold cursor-pointer transition-colors shadow-xs disabled:opacity-60"
             >
-              {!currentUser ? 'Masuk untuk Bayar QRIS' : 'Bayar QRIS Sandbox Rp 15.000'}
+              {!currentUser ? 'Masuk untuk Langganan via QRIS' : 'Langganan via QRIS · Rp 15.000'}
             </button>
           </div>
         </article>
@@ -583,56 +873,106 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
               onClick={() => handleStartCheckout('semester_59k')}
               className="w-full py-2.5 px-4 rounded-full bg-[#D64018] hover:bg-[#B83210] text-white text-xs font-bold cursor-pointer transition-colors shadow-xs disabled:opacity-60"
             >
-              {!currentUser ? 'Masuk untuk Bayar QRIS' : 'Bayar QRIS Sandbox Rp 59.000'}
+              {!currentUser ? 'Masuk untuk Langganan via QRIS' : 'Langganan via QRIS · Rp 59.000'}
             </button>
           </div>
         </article>
       </div>
 
-      {/* QRIS Sandbox Checkout Confirmation Box */}
+      {/* Tagihan Pembayaran QRIS Card */}
       {pendingTx && (
-        <div className="rounded-3xl border-2 border-[#1B1411] bg-[#FAF6F0] p-5 space-y-3">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-white border border-[#E8DDD2] flex items-center justify-center shrink-0">
-                <QrCode className="w-5 h-5 text-[#1B1411]" />
-              </div>
-              <div>
-                <p className="text-sm font-bold text-[#1B1411]">
-                  Pembayaran QRIS Sandbox (
-                  {pendingTx.packageId === 'semester_59k' ? 'Semester' : 'Bulanan'})
+        <div className="rounded-3xl border-2 border-[#1B1411] bg-white overflow-hidden shadow-md">
+          {/* Top Merchant Strip */}
+          <div className="bg-[#1B1411] text-[#FAF6F0] px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-lg bg-white text-[#1B1411] flex items-center justify-center shrink-0">
+                <QrCode className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-[#FAF6F0]/75">
+                  QRIS · Standar Pembayaran Nasional
                 </p>
-                <p className="text-xs text-[#63564F]">
-                  Nominal: <strong className="text-[#1B1411]">{formatIdr(pendingTx.amountIdr)}</strong> ·
-                  ID: {pendingTx.id}
+                <p className="text-xs sm:text-sm font-extrabold tracking-tight truncate">
+                  BEMAS KULINER DIGITAL · <span className="font-mono font-semibold text-[#FAF6F0]/85">NMID: ID1026000881294</span>
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setPendingTx(null)}
-              className="text-xs font-bold text-[#63564F] hover:text-[#1B1411] cursor-pointer"
-            >
-              Tutup
-            </button>
+            <span className="px-3 py-1 rounded-full bg-[#D64018] text-white text-[10px] font-extrabold uppercase tracking-wider shrink-0">
+              Tagihan Pembayaran QRIS
+            </span>
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#E8DDD2] p-3.5 text-center space-y-1.5">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-[#63564F]">
-              Kode QRIS Sandbox Simulasi
-            </p>
-            <p className="font-mono text-xs text-[#1B1411] break-all">{pendingTx.qrisCode}</p>
-          </div>
+          {/* Card Body */}
+          <div className="p-5 sm:p-6 bg-[#FAF6F0]/55 flex flex-col md:flex-row items-center md:items-stretch gap-6">
+            {/* Crisp SVG QR Matrix or Midtrans QR Image */}
+            <div className="flex flex-col items-center justify-center gap-2 bg-white border border-[#E8DDD2] rounded-2xl p-4 shrink-0">
+              {/^https:\/\//i.test(pendingTx.qrisCode) ? (
+                <img
+                  src={pendingTx.qrisCode}
+                  alt={`Kode QR Pembayaran QRIS (${pendingTx.id})`}
+                  className="w-44 h-44 rounded-xl border border-[#E8DDD2] bg-white p-1.5 object-contain shadow-2xs"
+                />
+              ) : (
+                <QrisMatrixSvg qrisCode={pendingTx.qrisCode} />
+              )}
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#63564F]">
+                Scan via m-Banking / e-Wallet
+              </span>
+            </div>
 
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              disabled={isSubmitting}
-              onClick={handleConfirmSandboxPayment}
-              className="px-5 py-2.5 rounded-full bg-[#1B5E43] hover:bg-[#144733] text-white text-xs font-bold cursor-pointer transition-colors disabled:opacity-60"
-            >
-              {isSubmitting ? 'Mengonfirmasi...' : 'Simulasikan Pembayaran QRIS Berhasil'}
-            </button>
+            {/* Payment Details & Actions */}
+            <div className="flex-1 min-w-0 flex flex-col justify-between gap-4 w-full text-center md:text-left">
+              <div className="space-y-2.5">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#1B5E43]">
+                    {pendingTx.packageId === 'semester_59k'
+                      ? 'BEMAS Pro Semester (6 Bulan)'
+                      : 'BEMAS Pro Bulanan (30 Hari)'}
+                  </span>
+                  <h3 className="font-display text-2xl sm:text-3xl font-extrabold text-[#1B1411] mt-0.5">
+                    {formatIdr(pendingTx.amountIdr)}
+                  </h3>
+                </div>
+
+                <div className="rounded-xl bg-white border border-[#E8DDD2] px-3.5 py-2.5 text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="text-[#63564F] font-medium">Kode Referensi</span>
+                    <span className="font-mono font-bold text-[#1B1411]">{pendingTx.id}</span>
+                  </div>
+                  <p className="font-mono text-[10px] text-[#63564F] break-all text-left">
+                    {pendingTx.qrisCode}
+                  </p>
+                </div>
+
+                <p className="text-xs text-[#63564F] leading-relaxed">
+                  Pindai kode QR menggunakan aplikasi m-Banking atau e-Wallet pilihan Anda. Status
+                  BEMAS Pro Anda akan aktif secara otomatis begitu pembayaran diterima sistem.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E8DDD2]">
+                <div
+                  role="status"
+                  className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#EAF4EE] border border-[#CFE3D6] text-[#1B5E43] text-xs font-bold"
+                >
+                  <span className="w-2 h-2 rounded-full bg-[#1B5E43] animate-pulse" aria-hidden="true" />
+                  <span>
+                    Menunggu Pembayaran ·{' '}
+                    {String(Math.floor(remainingSeconds / 60)).padStart(2, '0')}:
+                    {String(remainingSeconds % 60).padStart(2, '0')}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={handleCancelPendingTx}
+                  className="px-4 py-2 rounded-full bg-white hover:bg-[#FAF6F0] border border-[#E8DDD2] text-[#63564F] hover:text-[#1B1411] text-xs font-bold cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  Batalkan Tagihan
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -659,10 +999,22 @@ export const SubscriptionSection: React.FC<SubscriptionSectionProps> = ({
                   className={`font-bold px-2.5 py-0.5 rounded-full ${
                     tx.status === 'paid'
                       ? 'bg-[#EAF4EE] text-[#1B5E43]'
-                      : 'bg-[#FDF0EB] text-[#D64018]'
+                      : tx.status === 'pending'
+                      ? 'bg-[#FEF7EA] text-[#9A5B13]'
+                      : tx.status === 'failed'
+                      ? 'bg-[#FDF0EB] text-[#B91C1C]'
+                      : 'bg-[#FAF6F0] border border-[#E8DDD2] text-[#63564F]'
                   }`}
                 >
-                  {tx.status === 'paid' ? 'Lunas (Sandbox)' : tx.status}
+                  {tx.status === 'paid'
+                    ? 'Lunas (QRIS)'
+                    : tx.status === 'pending'
+                    ? 'Menunggu Pembayaran'
+                    : tx.status === 'cancelled'
+                    ? 'Dibatalkan'
+                    : tx.status === 'expired'
+                    ? 'Kedaluwarsa'
+                    : 'Gagal'}
                 </span>
               </div>
             ))}

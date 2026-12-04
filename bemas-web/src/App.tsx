@@ -21,7 +21,7 @@ const ResetPasswordPage = lazy(() =>
 const ProKitchenPage = lazy(() =>
   import('./pages/ProKitchenPage').then(m => ({ default: m.ProKitchenPage }))
 );
-import { STORAGE_KEYS, STORAGE_SYNC_EVENT } from './services/storage';
+import { STORAGE_KEYS, STORAGE_SYNC_EVENT, safeRemoveItem } from './services/storage';
 import { setServerGeminiConfigured } from './services/aiPreferences';
 import { apiRequest, clearAuthSession, getAuthToken, getStoredSessionUser, updateStoredSessionUser } from './services/apiClient';
 import { CulinaryPlace, ProReminderItem, Recipe, User } from './types';
@@ -30,7 +30,9 @@ import {
   MapPin,
   Home,
   Heart,
-  Crown
+  Crown,
+  CheckCircle2,
+  X
 } from 'lucide-react';
 
 const TAB_TO_HASH: Record<EssentialTab, string> = {
@@ -104,7 +106,6 @@ export function App() {
     return 'home';
   });
   const [currentUser, setCurrentUser] = useState<User | null>(() => getStoredSessionUser());
-  const [searchQuery, setSearchQuery] = useState('');
 
   // Post-registration & auth notices
   const [registeredEmail, setRegisteredEmail] = useState<string>('');
@@ -119,6 +120,7 @@ export function App() {
   const [, setStorageSyncTick] = useState(0);
   const [proSyncTick, setProSyncTick] = useState(0);
   const [notifications, setNotifications] = useState<HeaderNotificationItem[]>([]);
+  const [proActiveToast, setProActiveToast] = useState<string | null>(null);
 
   const syncReminderNotifications = (
     items: ProReminderItem[],
@@ -128,21 +130,21 @@ export function App() {
     const isUnread = options?.unread ?? true;
     const timeLabel = options?.prefixTimeLabel || 'Baru saja';
     setNotifications(prev => {
+      const prevMap = new Map(prev.map(item => [item.id, item]));
       const nextMap = new Map<string, HeaderNotificationItem>();
       items.slice(0, 2).forEach(rem => {
+        const oldItem = prevMap.get(rem.id);
         nextMap.set(rem.id, {
           id: rem.id,
           title: rem.title,
           message: rem.message,
           timeLabel,
-          read: !isUnread
+          read: oldItem ? oldItem.read : !isUnread
         });
       });
       prev.forEach(oldItem => {
         if (!nextMap.has(oldItem.id)) {
           nextMap.set(oldItem.id, oldItem);
-        } else if (!isUnread && oldItem.read) {
-          nextMap.set(oldItem.id, { ...nextMap.get(oldItem.id)!, read: true });
         }
       });
       return Array.from(nextMap.values()).slice(0, 8);
@@ -283,6 +285,37 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let toastTimer: number | undefined;
+    const handleProActivated = (event: Event) => {
+      const packageLabel = (event as CustomEvent<{ packageLabel?: string }>).detail?.packageLabel;
+      const newNotif: HeaderNotificationItem = {
+        id: 'notif-pro-active-' + Date.now(),
+        title: 'BEMAS Pro Resmi Aktif!',
+        message:
+          'Selamat! Anda kini berstatus Pro dan dapat menikmati Meal Plan 7 Hari, Stok Kulkas, serta Scan Struk AI.',
+        timeLabel: 'Baru saja',
+        read: false
+      };
+      setNotifications(prev => [newNotif, ...prev].slice(0, 8));
+      setProActiveToast(
+        packageLabel
+          ? `BEMAS Pro Resmi Aktif (${packageLabel})! Semua fitur Pro sekarang siap digunakan.`
+          : 'BEMAS Pro Resmi Aktif! Semua fitur Meal Plan 7 Hari, Stok Kulkas, & Scan Struk AI siap digunakan.'
+      );
+      if (toastTimer) window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => {
+        setProActiveToast(null);
+      }, 5500);
+    };
+    window.addEventListener('bemas-pro-activated', handleProActivated);
+    return () => {
+      window.removeEventListener('bemas-pro-activated', handleProActivated);
+      if (toastTimer) window.clearTimeout(toastTimer);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!currentUser) {
       setNotifications([]);
       return;
@@ -367,22 +400,14 @@ export function App() {
 
   const handleLogout = () => {
     clearAuthSession();
+    safeRemoveItem('bemas_recipe_studio_session_v1', true);
     setCurrentUser(null);
     setNotifications([]);
+    setProActiveToast(null);
     setRegisteredEmail('');
     setAuthNotice(null);
     setRegistrationSuccessNotice(false);
     handleSelectTab('home');
-  };
-
-  const handleGlobalSearchSubmit = (query: string) => {
-    setSearchQuery(query);
-    setSelectedMapPlace(null);
-    if (activeTab !== 'map') {
-      setActiveTab('map');
-      syncUrlHash('map');
-      scrollToTop();
-    }
   };
 
   // 1. DEDICATED LOGIN PAGE
@@ -468,9 +493,6 @@ export function App() {
           navigateToAuthView('register');
         }}
         onLogout={handleLogout}
-        searchQuery={searchQuery}
-        setSearchQuery={setSearchQuery}
-        onSearchSubmit={handleGlobalSearchSubmit}
         onLogoClick={() => handleSelectTab('home')}
         onLocationClick={() => handleOpenMapPlace()}
         onProfileClick={() => handleSelectTab('profile')}
@@ -480,6 +502,24 @@ export function App() {
         }
         onOpenProNotifications={() => handleSelectTab('pro')}
       />
+
+      {proActiveToast && (
+        <div
+          role="status"
+          className="fixed top-16 right-4 z-50 max-w-sm rounded-2xl bg-[#1B5E43] text-white px-4 py-3 shadow-xl border border-[#CFE3D6]/30 flex items-start gap-2.5 text-xs sm:text-sm font-semibold animate-bemas-up"
+        >
+          <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
+          <span className="flex-1">{proActiveToast}</span>
+          <button
+            type="button"
+            onClick={() => setProActiveToast(null)}
+            aria-label="Tutup notifikasi Pro"
+            className="p-0.5 rounded-full hover:bg-white/15 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 flex w-full max-w-[1440px] mx-auto px-4 sm:px-8">
         <Sidebar
@@ -540,9 +580,7 @@ export function App() {
               <MapSection
                 onGoHome={() => handleSelectTab('home')}
                 onGoToRecipe={() => handleSelectTab('recipe')}
-                externalSearchQuery={searchQuery}
                 initialSelectedPlace={selectedMapPlace}
-                onClearExternalSearch={() => setSearchQuery('')}
                 currentUser={currentUser}
                 onRequireLogin={() =>
                   handleRequireLogin(

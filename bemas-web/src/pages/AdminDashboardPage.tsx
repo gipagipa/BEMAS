@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   AlertCircle,
   Archive,
@@ -100,6 +101,12 @@ const OSM_AREA_PRESETS = [
 
 type OsmPresetId = (typeof OSM_AREA_PRESETS)[number]['id'];
 
+interface GeocodeCandidate {
+  displayName: string;
+  lat: number;
+  lng: number;
+}
+
 interface PlaceFormState {
   name: string;
   category: CulinaryPlace['category'];
@@ -152,6 +159,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [proTransactions, setProTransactions] = useState<PaymentTransaction[]>([]);
   const [proRevenueIdr, setProRevenueIdr] = useState<number>(0);
   const [updatingProUserId, setUpdatingProUserId] = useState<string | null>(null);
+  const [settlingTxId, setSettlingTxId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('Semua');
@@ -165,6 +173,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [editingPlaceId, setEditingPlaceId] = useState<string | null>(null);
   const [formState, setFormState] = useState<PlaceFormState>(createEmptyPlaceForm);
   const [formError, setFormError] = useState<string | null>(null);
+  const [isGeocodingSearch, setIsGeocodingSearch] = useState(false);
+  const [isReverseGeocoding, setIsReverseGeocoding] = useState(false);
+  const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const [geocodeCandidates, setGeocodeCandidates] = useState<GeocodeCandidate[]>([]);
+  const [suggestedMapAddress, setSuggestedMapAddress] = useState<string | null>(null);
+  const [geocodeNotice, setGeocodeNotice] = useState<string | null>(null);
+  const formAddressRef = useRef(formState.address);
+  formAddressRef.current = formState.address;
 
   // State Balasan Laporan Kendala (FR-11)
   const [replyingReportId, setReplyingReportId] = useState<string | null>(null);
@@ -245,6 +261,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   };
 
+  const handleAdminSettleTransaction = async (transactionId: string) => {
+    setSettlingTxId(transactionId);
+    const res = await apiRequest<{ success: boolean; error?: string }>(
+      `/api/v1/admin/pro/transactions/${encodeURIComponent(transactionId)}/settle`,
+      { method: 'POST' }
+    );
+    setSettlingTxId(null);
+    if (res.ok && res.data?.success) {
+      showToast('Pembayaran QRIS berhasil diverifikasi lunas dan akun Pro aktif.');
+      await refreshData();
+    } else {
+      showToast(res.error || 'Gagal memverifikasi pembayaran transaksi.');
+    }
+  };
+
   useEffect(() => {
     if (!currentUser || currentUser.role !== 'admin') return;
     refreshData();
@@ -276,11 +307,46 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isFormModalOpen, deleteTarget, isOsmModalOpen]);
 
+  const handleReverseGeocode = async (lat: number, lng: number, forceFillAddress = false) => {
+    setIsReverseGeocoding(true);
+    setGeocodeNotice(null);
+    try {
+      const res = await apiRequest<{
+        success?: boolean;
+        address?: string;
+        displayName?: string;
+        display_name?: string;
+        result?: { address?: string; displayName?: string };
+      }>(
+        `/api/v1/admin/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
+      );
+      if (!res.ok || !res.data) return;
+      const resolvedAddress =
+        (typeof res.data.address === 'string' && res.data.address.trim()) ||
+        (typeof res.data.displayName === 'string' && res.data.displayName.trim()) ||
+        (typeof res.data.display_name === 'string' && res.data.display_name.trim()) ||
+        (typeof res.data.result?.address === 'string' && res.data.result.address.trim()) ||
+        (typeof res.data.result?.displayName === 'string' && res.data.result.displayName.trim()) ||
+        '';
+      if (!resolvedAddress) return;
+
+      if (forceFillAddress || !formAddressRef.current.trim()) {
+        setFormState(prev => ({ ...prev, address: resolvedAddress }));
+        setSuggestedMapAddress(null);
+      } else {
+        setSuggestedMapAddress(resolvedAddress);
+      }
+    } finally {
+      setIsReverseGeocoding(false);
+    }
+  };
+
   // Inisialisasi Leaflet Pin Picker Map saat modal Tambah/Edit dibuka (SRS UCD-8 Alt 3a)
   useEffect(() => {
     if (!isFormModalOpen || !pinMapContainerRef.current) return;
     const container = pinMapContainerRef.current;
     let resizeObserver: ResizeObserver | null = null;
+    let invalidateTimer: number | undefined;
 
     try {
       const startLat = isValidCoordinate(formState.lat, formState.lng)
@@ -304,15 +370,32 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         iconAnchor: [12, 12]
       });
 
-      const marker = L.marker([startLat, startLng], { icon: pinIcon }).addTo(map);
+      const marker = L.marker([startLat, startLng], { icon: pinIcon, draggable: true }).addTo(map);
       pinMarkerRef.current = marker;
 
+      const applyPickedCoords = (latNum: number, lngNum: number) => {
+        const latStr = latNum.toFixed(5);
+        const lngStr = lngNum.toFixed(5);
+        marker.setLatLng([latNum, lngNum]);
+        if (typeof map.panTo === 'function') {
+          map.panTo([latNum, lngNum]);
+        }
+        setFormState(prev => ({ ...prev, lat: latStr, lng: lngStr }));
+        void handleReverseGeocode(latNum, lngNum, false);
+      };
+
       map.on('click', (ev: L.LeafletMouseEvent) => {
-        const clickedLat = ev.latlng.lat.toFixed(5);
-        const clickedLng = ev.latlng.lng.toFixed(5);
-        marker.setLatLng(ev.latlng);
-        setFormState(prev => ({ ...prev, lat: clickedLat, lng: clickedLng }));
+        applyPickedCoords(ev.latlng.lat, ev.latlng.lng);
       });
+
+      marker.on('dragend', () => {
+        const pos = marker.getLatLng();
+        applyPickedCoords(pos.lat, pos.lng);
+      });
+
+      invalidateTimer = window.setTimeout(() => {
+        map.invalidateSize();
+      }, 150);
 
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => {
@@ -325,6 +408,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
 
     return () => {
+      if (invalidateTimer !== undefined) window.clearTimeout(invalidateTimer);
       if (resizeObserver) resizeObserver.disconnect();
       if (pinMapRef.current) {
         pinMapRef.current.remove();
@@ -405,15 +489,26 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     );
   }
 
+  const resetGeocodeHelpers = () => {
+    setIsGeocodingSearch(false);
+    setIsReverseGeocoding(false);
+    setIsLocatingGps(false);
+    setGeocodeCandidates([]);
+    setSuggestedMapAddress(null);
+    setGeocodeNotice(null);
+  };
+
   const openCreateModal = () => {
     setEditingPlaceId(null);
     setFormState(createEmptyPlaceForm());
     setFormError(null);
+    resetGeocodeHelpers();
     setIsFormModalOpen(true);
   };
 
   const openEditModal = (place: CulinaryPlace) => {
-    const latest = allPlaces.find(p => p.id === place.id && !p.deletedAt);    if (!latest) {
+    const latest = allPlaces.find(p => p.id === place.id && !p.deletedAt);
+    if (!latest) {
       showToast('Data tidak ditemukan');
       refreshData();
       return;
@@ -437,7 +532,140 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           : [{ id: `menu-${Date.now()}`, name: latest.featuredMenu, price: 18000, isPopular: true }]
     });
     setFormError(null);
+    resetGeocodeHelpers();
     setIsFormModalOpen(true);
+  };
+
+  const applyMapFocus = (latNum: number, lngNum: number, zoom = 16) => {
+    try {
+      pinMarkerRef.current?.setLatLng([latNum, lngNum]);
+      if (pinMapRef.current) {
+        if (typeof pinMapRef.current.setView === 'function') {
+          pinMapRef.current.setView([latNum, lngNum], zoom);
+        } else if (typeof pinMapRef.current.panTo === 'function') {
+          pinMapRef.current.panTo([latNum, lngNum]);
+        }
+      }
+    } catch {
+      // aman di jsdom tanpa canvas
+    }
+  };
+
+  const handleSelectGeocodeCandidate = (candidate: GeocodeCandidate) => {
+    setFormState(prev => ({
+      ...prev,
+      lat: candidate.lat.toFixed(5),
+      lng: candidate.lng.toFixed(5),
+      address: prev.address.trim() ? prev.address : candidate.displayName
+    }));
+    if (formState.address.trim()) {
+      setSuggestedMapAddress(candidate.displayName);
+    } else {
+      setSuggestedMapAddress(null);
+    }
+    applyMapFocus(candidate.lat, candidate.lng, 16);
+    setGeocodeNotice(null);
+  };
+
+  const handleGeocodeSearch = async () => {
+    const query = formState.address.trim() || formState.name.trim();
+    if (query.length < 3) {
+      setGeocodeNotice('Masukkan minimal 3 karakter alamat atau nama tempat untuk dicari di peta.');
+      return;
+    }
+    setIsGeocodingSearch(true);
+    setGeocodeNotice(null);
+    setGeocodeCandidates([]);
+    try {
+      const res = await apiRequest<{
+        success?: boolean;
+        results?: Array<Record<string, unknown>>;
+        candidates?: Array<Record<string, unknown>>;
+        error?: string;
+      }>(`/api/v1/admin/geocode/search?q=${encodeURIComponent(query)}`);
+
+      if (!res.ok) {
+        setGeocodeNotice(res.error || 'Gagal mencari koordinat lokasi di peta.');
+        return;
+      }
+
+      const rawList = Array.isArray(res.data?.results)
+        ? res.data.results
+        : Array.isArray(res.data?.candidates)
+        ? res.data.candidates
+        : Array.isArray(res.data)
+        ? (res.data as Array<Record<string, unknown>>)
+        : [];
+
+      const candidates: GeocodeCandidate[] = rawList
+        .map(item => {
+          const latNum = Number(item?.lat);
+          const lngNum = Number(item?.lng ?? item?.lon);
+          const label =
+            (typeof item?.address === 'string' && item.address.trim()) ||
+            (typeof item?.displayName === 'string' && item.displayName.trim()) ||
+            (typeof item?.display_name === 'string' && item.display_name.trim()) ||
+            (typeof item?.name === 'string' && item.name.trim()) ||
+            '';
+          if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || !isValidCoordinate(latNum, lngNum)) {
+            return null;
+          }
+          return {
+            displayName: label || `${latNum.toFixed(5)}, ${lngNum.toFixed(5)}`,
+            lat: latNum,
+            lng: lngNum
+          };
+        })
+        .filter((c): c is GeocodeCandidate => Boolean(c));
+
+      if (candidates.length === 0) {
+        setGeocodeNotice('Lokasi tidak ditemukan. Silakan klik atau geser pin pada peta secara manual.');
+        return;
+      }
+
+      setGeocodeCandidates(candidates);
+      const first = candidates[0];
+      setFormState(prev => ({
+        ...prev,
+        lat: first.lat.toFixed(5),
+        lng: first.lng.toFixed(5),
+        address: prev.address.trim() ? prev.address : first.displayName
+      }));
+      if (formState.address.trim()) {
+        setSuggestedMapAddress(first.displayName);
+      }
+      applyMapFocus(first.lat, first.lng, 16);
+    } finally {
+      setIsGeocodingSearch(false);
+    }
+  };
+
+  const handleUseGpsLocation = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGeocodeNotice('Browser tidak mendukung fitur lokasi GPS.');
+      return;
+    }
+    setIsLocatingGps(true);
+    setGeocodeNotice(null);
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        const latNum = pos.coords.latitude;
+        const lngNum = pos.coords.longitude;
+        setFormState(prev => ({
+          ...prev,
+          lat: latNum.toFixed(5),
+          lng: lngNum.toFixed(5)
+        }));
+        applyMapFocus(latNum, lngNum, 16);
+        setIsLocatingGps(false);
+        void handleReverseGeocode(latNum, lngNum, true);
+      },
+      () => {
+        setIsLocatingGps(false);
+        setGeocodeNotice('Gagal membaca lokasi GPS. Pastikan izin lokasi diaktifkan atau pilih titik di peta.');
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
   };
 
   const handleAddMenuDraftRow = () => {
@@ -472,6 +700,42 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     if (isSubmitting) return;
     setFormError(null);
 
+    const cleanName = formState.name.trim();
+    const cleanAddress = formState.address.trim();
+    const cleanHours = formState.operatingHours.trim();
+    const cleanFeaturedMenu = formState.featuredMenu.trim();
+    const cleanImageUrl = formState.imageUrl.trim();
+
+    if (cleanName.length < 2) {
+      setFormError('Nama usaha/tempat minimal 2 karakter.');
+      return;
+    }
+    if (cleanAddress.length < 5) {
+      setFormError('Alamat lengkap minimal 5 karakter.');
+      return;
+    }
+    if (cleanHours.length < 3) {
+      setFormError('Jam operasional minimal 3 karakter (contoh: 08:00 - 21:00 WITA).');
+      return;
+    }
+    if (cleanFeaturedMenu.length < 2) {
+      setFormError('Menu unggulan minimal 2 karakter.');
+      return;
+    }
+    if (cleanImageUrl) {
+      let validUrl = false;
+      try {
+        const parsedUrl = new URL(cleanImageUrl);
+        validUrl = parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:';
+      } catch {
+        validUrl = false;
+      }
+      if (!validUrl) {
+        setFormError('URL foto tempat harus berupa tautan http:// atau https:// yang valid.');
+        return;
+      }
+    }
+
     if (
       !formState.lat.trim() ||
       !formState.lng.trim() ||
@@ -481,19 +745,37 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       return;
     }
 
+    const nonEmptyMenus = formState.menuList.filter(m => m.name.trim().length > 0);
+    const resolvedMenuList: MenuItem[] =
+      nonEmptyMenus.length > 0
+        ? nonEmptyMenus
+        : [
+            {
+              id: 'menu-default-1',
+              name: cleanFeaturedMenu,
+              price:
+                formState.priceRange === 'Mahal'
+                  ? 55000
+                  : formState.priceRange === 'Sedang'
+                  ? 28000
+                  : 15000,
+              isPopular: true
+            }
+          ];
+
     const payload = {
-      name: formState.name,
+      name: cleanName,
       category: formState.category,
-      address: formState.address,
+      address: cleanAddress,
       lat: Number(formState.lat),
       lng: Number(formState.lng),
-      operatingHours: formState.operatingHours,
-      phone: formState.phone,
-      featuredMenu: formState.featuredMenu,
+      operatingHours: cleanHours,
+      phone: formState.phone.trim(),
+      featuredMenu: cleanFeaturedMenu,
       priceRange: formState.priceRange,
-      imageUrl: formState.imageUrl,
+      imageUrl: cleanImageUrl,
       isVerified: formState.isVerified,
-      menuList: formState.menuList.filter(m => m.name.trim().length > 0)
+      menuList: resolvedMenuList
     };
 
     setIsSubmitting(true);
@@ -513,7 +795,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         setIsFormModalOpen(false);
         await refreshData();
         notifyStorageSync('places');
-        showToast('Data Berhasil Diperbarui di MySQL');
+        showToast('Data tempat kuliner berhasil diperbarui!');
       } else {
         const res = await apiRequest<{ success: boolean; place?: CulinaryPlace }>(
           '/api/v1/admin/places',
@@ -529,7 +811,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         setIsFormModalOpen(false);
         await refreshData();
         notifyStorageSync('places');
-        showToast('Data Berhasil Ditambahkan ke MySQL');
+        showToast('Tempat kuliner baru berhasil ditambahkan!');
       }
     } finally {
       setIsSubmitting(false);
@@ -737,7 +1019,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       )}
 
       {/* Breadcrumbs */}
-      <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-[#63564F] font-medium">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 px-6 sm:px-9 text-xs text-[#63564F] font-medium">
         <button
           type="button"
           onClick={onGoHome}
@@ -1188,14 +1470,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E8DDD2]">
               <div>
                 <h2 className="font-display text-lg sm:text-xl font-bold text-[#1B1411] tracking-tight">
-                  Manajemen Pelanggan &amp; Transaksi QRIS Sandbox (F14)
+                  Manajemen Pelanggan &amp; Transaksi Pro
                 </h2>
                 <p className="text-xs text-[#63564F] mt-0.5">
                   Pantau paket Gratis, Trial 7 Hari, Pro Bulanan/Semester, serta aktifkan atau nonaktifkan langganan secara manual.
                 </p>
               </div>
               <div className="rounded-2xl bg-[#EAF4EE] border border-[#CFE3D6] px-4 py-2.5 text-right">
-                <p className="text-[11px] font-bold text-[#1B5E43]">Total Pemasukan Sandbox</p>
+                <p className="text-[11px] font-bold text-[#1B5E43]">Total Pemasukan Langganan</p>
                 <p className="font-display text-lg font-extrabold text-[#1B5E43]">
                   Rp {proRevenueIdr.toLocaleString('id-ID')}
                 </p>
@@ -1271,10 +1553,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
           <div className="bemas-card rounded-3xl p-6 sm:p-7 space-y-3">
             <h3 className="font-display text-lg font-bold text-[#1B1411] pb-2 border-b border-[#E8DDD2]">
-              Riwayat Transaksi QRIS Sandbox ({proTransactions.length})
+              Riwayat Transaksi QRIS ({proTransactions.length})
             </h3>
             {proTransactions.length === 0 ? (
-              <p className="text-xs text-[#63564F]">Belum ada transaksi checkout QRIS Sandbox.</p>
+              <p className="text-xs text-[#63564F]">Belum ada transaksi pembayaran QRIS.</p>
             ) : (
               <div className="divide-y divide-[#E8DDD2]">
                 {proTransactions.map(tx => (
@@ -1297,11 +1579,33 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
                           tx.status === 'paid'
                             ? 'bg-[#EAF4EE] text-[#1B5E43] border-[#CFE3D6]'
-                            : 'bg-[#FEF7EA] text-[#9A5B13] border-[#E9CFA0]'
+                            : tx.status === 'pending'
+                            ? 'bg-[#FEF7EA] text-[#9A5B13] border-[#E9CFA0]'
+                            : tx.status === 'failed'
+                            ? 'bg-[#FDF0EB] text-[#B91C1C] border-[#F2D2C7]'
+                            : 'bg-[#FAF6F0] text-[#63564F] border-[#E8DDD2]'
                         }`}
                       >
-                        {tx.status}
+                        {tx.status === 'paid'
+                          ? 'Lunas'
+                          : tx.status === 'pending'
+                          ? 'Menunggu'
+                          : tx.status === 'cancelled'
+                          ? 'Dibatalkan'
+                          : tx.status === 'expired'
+                          ? 'Kedaluwarsa'
+                          : 'Gagal'}
                       </span>
+                      {tx.status === 'pending' && (
+                        <button
+                          type="button"
+                          disabled={settlingTxId === tx.id}
+                          onClick={() => void handleAdminSettleTransaction(tx.id)}
+                          className="px-3 py-1 rounded-full bg-[#1B5E43] hover:bg-[#144733] text-white text-[10px] font-bold cursor-pointer disabled:opacity-50 transition"
+                        >
+                          {settlingTxId === tx.id ? 'Memproses...' : 'Verifikasi Lunas'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1418,18 +1722,88 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="admin-place-address" className="block font-bold text-[#1B1411] mb-1">
-                  Alamat Lengkap <span className="text-[#D64018]">*</span>
-                </label>
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="admin-place-address" className="block font-bold text-[#1B1411]">
+                    Alamat Lengkap <span className="text-[#D64018]">*</span>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleGeocodeSearch()}
+                      disabled={isGeocodingSearch || isLocatingGps}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white border border-[#E8DDD2] hover:border-[#D64018] text-[#1B1411] hover:text-[#D64018] font-bold text-[11px] cursor-pointer disabled:opacity-50 transition"
+                    >
+                      {isGeocodingSearch ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Search className="w-3 h-3 text-[#D64018]" />
+                      )}
+                      <span>Cari di Peta</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUseGpsLocation}
+                      disabled={isLocatingGps || isGeocodingSearch}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white border border-[#E8DDD2] hover:border-[#1B5E43] text-[#1B1411] hover:text-[#1B5E43] font-bold text-[11px] cursor-pointer disabled:opacity-50 transition"
+                    >
+                      {isLocatingGps ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <MapPin className="w-3 h-3 text-[#1B5E43]" />
+                      )}
+                      <span>Gunakan GPS</span>
+                    </button>
+                  </div>
+                </div>
                 <input
                   id="admin-place-address"
                   type="text"
                   value={formState.address}
-                  onChange={e => setFormState(prev => ({ ...prev, address: e.target.value }))}
+                  onChange={e => {
+                    setSuggestedMapAddress(null);
+                    setFormState(prev => ({ ...prev, address: e.target.value }));
+                  }}
                   placeholder="Jl. Soekarno Hatta Km 15, Karang Joang, Balikpapan"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-[#E8DDD2] bg-[#FAF6F0] text-[#1B1411] focus:outline-hidden focus:border-[#D64018] focus:bg-white"
                 />
+
+                {suggestedMapAddress && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FDF0EB] border border-[#F2D2C7]">
+                    <span className="text-[11px] text-[#574F49] truncate max-w-full sm:max-w-[70%]">
+                      Alamat titik peta: <strong className="text-[#1B1411]">{suggestedMapAddress}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormState(prev => ({ ...prev, address: suggestedMapAddress }));
+                        setSuggestedMapAddress(null);
+                      }}
+                      className="px-2.5 py-1 rounded-full bg-[#D64018] hover:bg-[#B83210] text-white font-bold text-[11px] cursor-pointer shrink-0 transition"
+                    >
+                      Isi Alamat dari Titik Peta
+                    </button>
+                  </div>
+                )}
+
+                {geocodeNotice && (
+                  <p className="text-[11px] text-[#9A5B13] font-medium">{geocodeNotice}</p>
+                )}
+
+                {geocodeCandidates.length > 1 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {geocodeCandidates.map((cand, idx) => (
+                      <button
+                        key={`${cand.lat}-${cand.lng}-${idx}`}
+                        type="button"
+                        onClick={() => handleSelectGeocodeCandidate(cand)}
+                        className="px-2.5 py-1 rounded-full bg-[#FAF6F0] hover:bg-[#FDF0EB] border border-[#E8DDD2] hover:border-[#D64018] text-[11px] font-medium text-[#1B1411] text-left max-w-full truncate cursor-pointer transition"
+                      >
+                        📍 {cand.displayName}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -1500,10 +1874,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <div className="p-3.5 rounded-2xl bg-[#FAF6F0] border border-[#E8DDD2] space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-[#1B1411]">
-                    Koordinat Lokasi (Desimal atau Klik Peta Pembantu)
+                    Koordinat Lokasi (Desimal atau Klik/Geser Pin Peta)
                   </span>
                   <span className="text-[10px] text-[#D64018] font-semibold">
-                    Klik peta untuk geser pin
+                    {isReverseGeocoding
+                      ? 'Mengambil alamat titik peta...'
+                      : 'Klik peta atau seret pin untuk atur lokasi'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
@@ -1535,7 +1911,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <div
                   ref={pinMapContainerRef}
                   data-testid="admin-pin-picker-map"
-                  className="w-full h-40 rounded-xl border border-[#E8DDD2] overflow-hidden bg-white"
+                  className="w-full h-56 rounded-xl border border-[#E8DDD2] overflow-hidden bg-white relative z-0"
                 />
               </div>
 

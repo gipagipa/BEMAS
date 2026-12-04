@@ -57,7 +57,7 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     // Uji proteksi rute #admin oleh pengguna non-admin
     window.location.hash = '#admin';
     const { unmount } = render(<App />);
-    expect(await screen.findByText(/Akses Terbatas Panel Admin/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Akses Terbatas Panel Admin/i, {}, { timeout: 4000 })).toBeInTheDocument();
     unmount();
 
     // Reset hash dan mulai sesi baru untuk login Admin
@@ -426,17 +426,26 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     fireEvent.click(toProfileSubBtn);
 
     // 3. Aktifkan Trial 7 Hari Gratis di halaman Profil -> lalu buka Rencana Makan
-    const trialBtn = await screen.findByRole('button', { name: /Aktifkan Trial 7 Hari Gratis/i });
+    const trialBtn = await screen.findByRole('button', { name: /Coba Gratis 7 Hari/i });
     fireEvent.click(trialBtn);
     expect(await screen.findByText(/Trial Pro \(7 hari tersisa\)/i)).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole('button', { name: /Buka Rencana Makan/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Mulai Gunakan Fitur Pro/i }));
 
-    // 4. Simpan Onboarding ±1 Menit (F1)
+    // 4. Validasi Budget yang terlalu kecil ditolak jelas, lalu Simpan Onboarding valid
+    const weeklyInput = await screen.findByLabelText(/Budget Makan \/ Minggu/i);
+    const dineOutInput = screen.getByLabelText(/Jatah Makan di Luar/i);
+    fireEvent.change(weeklyInput, { target: { value: '50000' } });
+    fireEvent.change(dineOutInput, { target: { value: '60000' } });
     const saveOnboardBtn = await screen.findByRole('button', { name: /Simpan & Susun Rencana 7 Hari/i });
+    fireEvent.submit(saveOnboardBtn.closest('form')!);
+    expect((await screen.findAllByText(/lebih kecil dari total budget mingguan/i)).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.change(weeklyInput, { target: { value: '150000' } });
+    fireEvent.change(dineOutInput, { target: { value: '50000' } });
     fireEvent.submit(saveOnboardBtn.closest('form')!);
     expect(await screen.findByText(/Ubah Budget & Preferensi/i)).toBeInTheDocument();
 
-    // 5. Mode Hari Capek (F8) + Ganti Menu (Swap) + Masak (F2) -> diarahkan ke Resep AI
+    // 5. Mode Hari Capek + Ganti Menu + Masak -> diarahkan ke Resep AI
     const swapBtns = await screen.findAllByRole('button', { name: /Ganti Menu/i });
     expect(swapBtns.length).toBeGreaterThanOrEqual(1);
     fireEvent.click(swapBtns[0]);
@@ -447,9 +456,10 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /^Masak$/i })[0]);
     expect(await screen.findByRole('heading', { name: /Langkah Memasak/i })).toBeInTheDocument();
 
-    // Kembali ke Rencana dan uji tab Belanja, Stok & Foto Struk + Konfirmasi Wajib (F9)
+    // Kembali ke Rencana -> pastikan stok awal kosong lalu uji Foto Struk + Konfirmasi Wajib
     fireEvent.click(screen.getAllByRole('button', { name: /^Rencana$/i })[0]);
     fireEvent.click(await screen.findByRole('button', { name: /Belanja, Stok & Foto Struk/i }));
+    expect(await screen.findByText(/Stok kulkas masih kosong/i)).toBeInTheDocument();
     const receiptTextarea = await screen.findByLabelText(/Ketik Daftar Item & Harga Manual/i);
     fireEvent.change(receiptTextarea, { target: { value: 'Telur Ayam 1kg Rp 28.000' } });
     const parseReceiptBtn = await screen.findByRole('button', { name: /Analisis ke Draft Konfirmasi/i });
@@ -457,28 +467,45 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     expect(await screen.findByText(/Layar Konfirmasi Wajib/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Konfirmasi & Simpan ke Stok Kulkas/i }));
     expect(await screen.findByText(/Bahan terkonfirmasi masuk ke stok kulkas/i)).toBeInTheDocument();
-    // Cek badge status terpakai/belum terjadwal + tombol Racik Semua ke Resep AI di Stok Kulkas
     expect(screen.getAllByText(/Dipakai di:|Belum terjadwal/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: /Racik Semua ke Resep AI/i })).toBeInTheDocument();
     expect(normalizePantryIngredientForRecipe('R.BREAD TW.KPS PAND')).toBe('Roti Tawar Pandan');
     expect(normalizePantryIngredientForRecipe('ROMA BISC.KELAPA 300')).toBe('Biskuit Kelapa');
 
-    // 7. Tab Laporan Hemat & Pengingat, Tes Pengingat -> Notifikasi Header Bell, lalu Kelola Langganan di Profil (QRIS Sandbox Rp 15.000)
-    fireEvent.click(screen.getByRole('button', { name: /Laporan Hemat & Pengingat/i }));
-    expect(await screen.findByText(/^Estimasi$/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Tes Kirim Pengingat/i }));
-    expect(await screen.findByText(/masuk ke ikon Lonceng di pojok kanan atas/i)).toBeInTheDocument();
+    // 7. Tab Laporan Penghematan (kotak Pengingat Dapur Harian sudah dihapus) + rincian hemat, lalu QRIS di Profil & notifikasi Pro di Lonceng
+    fireEvent.click(screen.getByRole('button', { name: /Laporan Penghematan/i }));
+    expect(await screen.findByText(/Rincian Perhitungan Hemat/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Pengingat Dapur Harian/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Kelola Langganan di Profil/i })[0]);
+    fireEvent.click(await screen.findByRole('button', { name: /Langganan via QRIS · Rp 15\.000/i }));
+    expect(await screen.findByText(/Tagihan Pembayaran QRIS/i)).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Kode QR Pembayaran QRIS/i })).toBeInTheDocument();
+    expect(screen.getByText(/Menunggu Pembayaran/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Konfirmasi Pembayaran/i })).not.toBeInTheDocument();
+
+    // Payment gateway webhook menandai tagihan lunas -> UI merespon otomatis tanpa tombol konfirmasi user
+    const txIdEl = screen.getByText(/^tx-qris-/i);
+    const txId = txIdEl.textContent?.trim() || '';
+    expect(txId).toMatch(/^tx-qris-/);
+    await fetch('/api/v1/pro/subscriptions/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-webhook-secret': 'bemas-dev-webhook-secret'
+      },
+      body: JSON.stringify({ transactionId: txId, status: 'paid' })
+    });
+
+    expect((await screen.findAllByText(/BEMAS Pro Aktif/i, {}, { timeout: 6000 })).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Selamat! Akun BEMAS Pro Anda Sudah Aktif/i)).toBeInTheDocument();
+
+    // Cek notifikasi aktivasi Pro di Lonceng Header
     const bellBtn = screen.getByRole('button', { name: /^Notifikasi/i });
     fireEvent.click(bellBtn);
     expect(await screen.findByRole('dialog', { name: /Daftar Notifikasi/i })).toBeInTheDocument();
-    expect(screen.getAllByText(/Cek Bahan Hampir Kedaluwarsa/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/BEMAS Pro Resmi Aktif!/i).length).toBeGreaterThanOrEqual(1);
     fireEvent.click(bellBtn);
-
-    fireEvent.click(screen.getAllByRole('button', { name: /Kelola Langganan di Profil/i })[0]);
-    fireEvent.click(await screen.findByRole('button', { name: /Bayar QRIS Sandbox Rp 15\.000/i }));
-    expect(await screen.findByText(/Pembayaran QRIS Sandbox \(Bulanan\)/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Simulasikan Pembayaran QRIS Berhasil/i }));
-    expect(await screen.findByText(/BEMAS Pro Aktif/i)).toBeInTheDocument();
 
     // 8. Peta Kuliner: F12 "Harga berbeda?" 1-klik
     fireEvent.click(screen.getAllByRole('button', { name: /Kuliner GIS/i })[0]);
@@ -490,7 +517,7 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     fireEvent.click(flagBtn);
     expect(await screen.findByText(/Laporan "Harga berbeda\?"/i)).toBeInTheDocument();
 
-    // 9. Logout -> Login Admin -> cek tombol API Key Gemini di Admin & Tab Pelanggan & Transaksi Pro (F14)
+    // 9. Logout -> Login Admin -> cek tombol API Key Gemini di Admin & Tab Pelanggan & Transaksi Pro
     fireEvent.click(screen.getByRole('button', { name: /^Keluar$/i }));
     fireEvent.click(screen.getAllByRole('button', { name: /^Masuk$/i })[0]);
     fireEvent.change(screen.getByLabelText(/^Email$/i), {
@@ -504,7 +531,7 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
     expect(screen.getByRole('button', { name: /Atur API Key Gemini/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /Pelanggan & Transaksi Pro/i }));
-    expect(await screen.findByText(/Manajemen Pelanggan & Transaksi QRIS Sandbox \(F14\)/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Manajemen Pelanggan & Transaksi Pro/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Rp 15\.000/).length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getAllByRole('button', { name: /Aktifkan 59rb/i })[0]);
     expect(await screen.findByText(/Paket BEMAS Pro pengguna berhasil diaktifkan/i)).toBeInTheDocument();

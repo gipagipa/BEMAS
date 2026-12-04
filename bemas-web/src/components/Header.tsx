@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, MapPin, Search, LogOut, LogIn, UserPlus, X } from 'lucide-react';
+import { Bell, CheckCheck, MapPin, LogOut, LogIn, UserPlus } from 'lucide-react';
 import { User } from '../types';
 
 export interface HeaderNotificationItem {
@@ -16,8 +16,8 @@ interface HeaderProps {
   onNavigateToLogin: () => void;
   onNavigateToRegister: () => void;
   onLogout: () => void;
-  searchQuery: string;
-  setSearchQuery: (q: string) => void;
+  searchQuery?: string;
+  setSearchQuery?: (q: string) => void;
   onSearchSubmit?: (q: string) => void;
   onLogoClick?: () => void;
   onLocationClick?: () => void;
@@ -32,9 +32,6 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigateToLogin,
   onNavigateToRegister,
   onLogout,
-  searchQuery,
-  setSearchQuery,
-  onSearchSubmit,
   onLogoClick,
   onLocationClick,
   onProfileClick,
@@ -67,11 +64,6 @@ export const Header: React.FC<HeaderProps> = ({
   useEffect(() => {
     if (!currentUser) setNotifOpen(false);
   }, [currentUser]);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onSearchSubmit?.(searchQuery);
-  };
 
   return (
     <header className="bg-[#FAF6F0]/90 backdrop-blur-md border-b border-[#E8DDD2] px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between sticky top-0 z-30">
@@ -134,50 +126,6 @@ export const Header: React.FC<HeaderProps> = ({
           <span>Balikpapan, Kaltim</span>
         </button>
       </div>
-
-      {/* Universal Search Bar */}
-      <form
-        onSubmit={handleSubmit}
-        role="search"
-        className="order-last w-full mt-2.5 sm:order-none sm:mt-0 sm:flex-1 sm:max-w-lg sm:mx-6 relative flex items-center"
-      >
-        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#63564F] pointer-events-none flex items-center">
-          <Search className="w-4 h-4 text-[#63564F]" />
-        </span>
-        <input
-          type="text"
-          aria-label="Pencarian cepat kuliner"
-          enterKeyHint="search"
-          value={searchQuery}
-          onChange={e => setSearchQuery(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && onSearchSubmit) {
-              e.preventDefault();
-              onSearchSubmit(searchQuery);
-            }
-          }}
-          placeholder="Cari warung, menu, atau kuliner Balikpapan..."
-          className="w-full bg-white border border-[#E8DDD2] rounded-full pl-10 pr-24 py-2 text-xs text-[#1B1411] placeholder-[#63564F]/70 focus:outline-hidden focus:border-[#D64018] focus:ring-2 focus:ring-[#D64018]/15 transition-all font-medium shadow-2xs"
-        />
-        {searchQuery && (
-          <button
-            type="button"
-            onClick={() => setSearchQuery('')}
-            aria-label="Hapus pencarian"
-            title="Hapus pencarian"
-            className="absolute right-14 top-1/2 -translate-y-1/2 p-1 rounded-full text-[#63564F] hover:text-[#1B1411] hover:bg-[#E8DDD2]/60 transition-colors cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
-        <button
-          type="submit"
-          aria-label="Cari kuliner"
-          className="absolute right-1.5 top-1/2 -translate-y-1/2 px-3 py-1 rounded-full bg-[#1B1411] hover:bg-[#D64018] text-white text-[11px] font-bold transition-colors cursor-pointer"
-        >
-          Cari
-        </button>
-      </form>
 
       {/* Right Side: Notifications & Auth Controls */}
       <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
