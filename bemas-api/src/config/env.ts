@@ -25,6 +25,11 @@ export interface AppConfig {
   autoMigrate: boolean;
   seedDemoData: boolean;
   enablePaymentSandbox: boolean;
+  paymentWebhookSecret: string;
+  midtransServerKey: string;
+  midtransIsProduction: boolean;
+  xenditSecretKey: string;
+  xenditCallbackToken: string;
   defaultDemoPassword: string;
   emailProvider: EmailProviderOption;
   resendApiKey: string;
@@ -124,6 +129,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     autoMigrate: parseBool(env.AUTO_MIGRATE, true),
     seedDemoData: parseBool(env.SEED_DEMO_DATA, nodeEnv !== 'production'),
     enablePaymentSandbox: parseBool(env.ENABLE_PAYMENT_SANDBOX, nodeEnv !== 'production'),
+    paymentWebhookSecret: (
+      env.PAYMENT_WEBHOOK_SECRET ||
+      (nodeEnv !== 'production' ? 'bemas-dev-webhook-secret' : '')
+    ).trim(),
+    xenditSecretKey: (env.XENDIT_SECRET_KEY || '').trim(),
+    xenditCallbackToken: (env.XENDIT_CALLBACK_TOKEN || '').trim(),
+    midtransServerKey: (env.MIDTRANS_SERVER_KEY || '').trim(),
+    midtransIsProduction: parseBool(env.MIDTRANS_IS_PRODUCTION, false),
     defaultDemoPassword: env.DEFAULT_DEMO_PASSWORD || 'Password123!',
     emailProvider: parseEmailProvider(env.EMAIL_PROVIDER),
     resendApiKey: (env.RESEND_API_KEY || '').trim(),

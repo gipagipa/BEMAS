@@ -407,7 +407,7 @@ export class MySqlDataStore implements BemasDataStore {
     const [placeRows] = await this.pool.query<PlaceRow[]>(
       `SELECT id, name, category, address, lat, lng, operating_hours, phone, rating, reviews_count, image_url, featured_menu, price_range, is_verified, deleted_at
        FROM culinary_places ${whereClause}
-       ORDER BY created_at ASC, name ASC`
+       ORDER BY created_at DESC, name ASC`
     );
     if (placeRows.length === 0) return [];
     const placeIds = placeRows.map(p => p.id);
@@ -1120,7 +1120,7 @@ export class InMemoryDataStore implements BemasDataStore {
       deletedAt: null,
       menuList: input.menuList.map(m => ({ ...m }))
     };
-    this.places.push(created);
+    this.places.unshift(created);
     return { ...created, menuList: created.menuList.map(m => ({ ...m })) };
   }
 

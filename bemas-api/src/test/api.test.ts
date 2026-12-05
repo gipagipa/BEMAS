@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import request from 'supertest';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createApp } from '../app';
@@ -9,6 +10,7 @@ import { createDefaultMailSender, MailSender } from '../services/mailService';
 import {
   computeWeeklyReport,
   createInitialProState,
+  generateSevenDayMealPlans,
   getMonthKey,
   getTodayIsoDate,
   ingredientsMatch,
@@ -29,6 +31,7 @@ interface RecordedEmail {
 
 describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
   let app: ReturnType<typeof createApp>;
+  let store: InMemoryDataStore;
   let sentEmails: RecordedEmail[];
 
   beforeEach(async () => {
@@ -57,7 +60,7 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
         return { sent: true, provider: 'smtp' };
       }
     };
-    const store = await InMemoryDataStore.createSeeded('Password123!');
+    store = await InMemoryDataStore.createSeeded('Password123!');
     app = createApp(store, { enableRateLimit: false, mailSender });
   });
 
@@ -911,6 +914,13 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
       .set('Authorization', `Bearer ${userToken}`);
     expect(initRes.status).toBe(200);
     expect(initRes.body.state.planTier).toBe('free');
+    expect(initRes.body.state.pantry).toEqual([]);
+    expect(initRes.body.state.mealPlans).toHaveLength(7);
+    expect(initRes.body.state.preferences.reminderChannels).toEqual({
+      webPush: true,
+      email: false,
+      telegram: false
+    });
     expect(initRes.body.limits.dailyAiLimit).toBe(5);
     expect(initRes.body.limits.monthlyPhotoLimit).toBe(0);
     expect(initRes.body.limits.mealPlanVisibleDays).toBe(1);
@@ -1043,53 +1053,204 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
       .set('Authorization', `Bearer ${userToken}`);
     expect(remTestRes.status).toBe(200);
 
-    // F13: Checkout QRIS Sandbox (Rp 15.000 & cancel, then Rp 59.000 Semester)
+    // F13: Checkout QRIS (anti-duplikat tagihan pending, user tidak bisa self-confirm, validasi nominal & idempotensi webhook, expiry 15 menit)
+    const checkout59First = await request(app)
+      .post('/api/v1/pro/subscriptions/checkout')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ packageId: 'semester_59k' });
+    expect(checkout59First.status).toBe(201);
+
+    // Checkout ulang paket sama me-reuse invoice pending yang masih aktif
+    const checkout59Reuse = await request(app)
+      .post('/api/v1/pro/subscriptions/checkout')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ packageId: 'semester_59k' });
+    expect(checkout59Reuse.status).toBe(200);
+    expect(checkout59Reuse.body.reused).toBe(true);
+    expect(checkout59Reuse.body.transaction.id).toBe(checkout59First.body.transaction.id);
+
+    // Pindah ke paket berbeda (monthly_15k) otomatis membatalkan tagihan 59k yang pending
     const checkout15Res = await request(app)
       .post('/api/v1/pro/subscriptions/checkout')
       .set('Authorization', `Bearer ${userToken}`)
       .send({ packageId: 'monthly_15k' });
     expect(checkout15Res.status).toBe(201);
     expect(checkout15Res.body.transaction.amountIdr).toBe(15000);
-    expect(checkout15Res.body.transaction.method).toBe('QRIS_SANDBOX');
+    expect(checkout15Res.body.transaction.method).toBe('QRIS');
+    expect(checkout15Res.body.transaction.qrisCode).not.toContain('SANDBOX');
 
-    const prevSandboxFlag = config.enablePaymentSandbox;
-    config.enablePaymentSandbox = false;
-    try {
-      const blockedSandboxRes = await request(app)
-        .post('/api/v1/pro/subscriptions/confirm-sandbox')
-        .set('Authorization', `Bearer ${userToken}`)
-        .send({ transactionId: checkout15Res.body.transaction.id });
-      expect(blockedSandboxRes.status).toBe(403);
-    } finally {
-      config.enablePaymentSandbox = prevSandboxFlag;
-    }
+    const old59Poll = await request(app)
+      .get(`/api/v1/pro/subscriptions/transactions/${checkout59First.body.transaction.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(old59Poll.body.transaction.status).toBe('cancelled');
 
-    const [confirmA, confirmB] = await Promise.all([
-      request(app)
-        .post('/api/v1/pro/subscriptions/confirm-sandbox')
-        .set('Authorization', `Bearer ${userToken}`)
-        .send({ transactionId: checkout15Res.body.transaction.id }),
-      request(app)
-        .post('/api/v1/pro/subscriptions/confirm-sandbox')
-        .set('Authorization', `Bearer ${userToken}`)
-        .send({ transactionId: checkout15Res.body.transaction.id })
-    ]);
-    const confirmStatuses = [confirmA.status, confirmB.status].sort((a, b) => a - b);
-    expect(confirmStatuses).toEqual([200, 409]);
-    const confirm15Res = confirmA.status === 200 ? confirmA : confirmB;
-    expect(confirm15Res.body.state.planTier).toBe('pro');
-    expect(confirm15Res.body.state.activePackage).toBe('monthly_15k');
-
-    const repeatConfirmRes = await request(app)
+    // User tidak boleh mengonfirmasi pembayaran sendiri
+    const selfConfirmBlocked = await request(app)
       .post('/api/v1/pro/subscriptions/confirm-sandbox')
       .set('Authorization', `Bearer ${userToken}`)
       .send({ transactionId: checkout15Res.body.transaction.id });
-    expect(repeatConfirmRes.status).toBe(409);
+    expect(selfConfirmBlocked.status).toBe(403);
+
+    // Polling awal tetap pending
+    const pollBefore = await request(app)
+      .get(`/api/v1/pro/subscriptions/transactions/${checkout15Res.body.transaction.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(pollBefore.status).toBe(200);
+    expect(pollBefore.body.transaction.status).toBe('pending');
+
+    // Webhook dengan secret salah ditolak 401
+    const badWebhook = await request(app)
+      .post('/api/v1/pro/subscriptions/webhook')
+      .set('x-webhook-secret', 'wrong-secret')
+      .send({ transactionId: checkout15Res.body.transaction.id, status: 'paid' });
+    expect(badWebhook.status).toBe(401);
+
+    // Webhook dengan nominal berbeda dari tagihan ditolak 400
+    const mismatchAmountWebhook = await request(app)
+      .post('/api/v1/pro/subscriptions/webhook')
+      .set('x-webhook-secret', config.paymentWebhookSecret)
+      .send({ transactionId: checkout15Res.body.transaction.id, status: 'paid', amountIdr: 1000 });
+    expect(mismatchAmountWebhook.status).toBe(400);
+
+    // Webhook resmi memproses settlement secara atomik & idempoten (race condition hanya memperpanjang 1x)
+    const [webhookA, webhookB] = await Promise.all([
+      request(app)
+        .post('/api/v1/pro/subscriptions/webhook')
+        .set('x-webhook-secret', config.paymentWebhookSecret)
+        .send({ transactionId: checkout15Res.body.transaction.id, status: 'paid', amountIdr: 15000 }),
+      request(app)
+        .post('/api/v1/pro/subscriptions/webhook')
+        .set('x-webhook-secret', config.paymentWebhookSecret)
+        .send({ transactionId: checkout15Res.body.transaction.id, status: 'paid', amountIdr: 15000 })
+    ]);
+    expect([webhookA.status, webhookB.status]).toEqual([200, 200]);
+    const primaryRes = webhookA.body.overview ? webhookA : webhookB;
+    const retryRes = webhookA.body.overview ? webhookB : webhookA;
+    expect(retryRes.body.idempotent).toBe(true);
+    expect(primaryRes.body.overview.state.planTier).toBe('pro');
+    expect(primaryRes.body.overview.state.activePackage).toBe('monthly_15k');
+    // Masa aktif hanya bertambah ~30 hari (1x), bukan 60 hari (2x)
+    expect(primaryRes.body.overview.state.subscriptionEndsAt - Date.now()).toBeLessThan(35 * 24 * 60 * 60 * 1000);
+
+    // Polling setelah dibayar otomatis menerima status paid + overview Pro
+    const pollAfter = await request(app)
+      .get(`/api/v1/pro/subscriptions/transactions/${checkout15Res.body.transaction.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(pollAfter.status).toBe(200);
+    expect(pollAfter.body.transaction.status).toBe('paid');
+    expect(pollAfter.body.overview.state.planTier).toBe('pro');
 
     const stateAfterConfirm = await request(app)
       .get('/api/v1/pro/state')
       .set('Authorization', `Bearer ${userToken}`);
-    expect(stateAfterConfirm.body.state.subscriptionEndsAt).toBe(confirm15Res.body.state.subscriptionEndsAt);
+    expect(stateAfterConfirm.body.state.subscriptionEndsAt).toBe(
+      primaryRes.body.overview.state.subscriptionEndsAt
+    );
+
+    // Tagihan yang sudah lewat 15 menit otomatis berubah menjadi expired dan ditolak saat webhook paid
+    await store.createPaymentTransaction({
+      id: 'tx-qris-expired-test',
+      userId: authUser.id,
+      userName: 'Giva',
+      userEmail: 'giva@student.itk.ac.id',
+      packageId: 'monthly_15k',
+      amountIdr: 15000,
+      method: 'QRIS',
+      status: 'pending',
+      qrisCode: 'BEMAS-QRIS|monthly_15k|RP15000|tx-qris-expired-test',
+      createdAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      paidAt: null
+    });
+    const expiredWebhookRes = await request(app)
+      .post('/api/v1/pro/subscriptions/webhook')
+      .set('x-webhook-secret', config.paymentWebhookSecret)
+      .send({ transactionId: 'tx-qris-expired-test', status: 'paid' });
+    expect(expiredWebhookRes.status).toBe(409);
+    const expiredPollRes = await request(app)
+      .get('/api/v1/pro/subscriptions/transactions/tx-qris-expired-test')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(expiredPollRes.body.transaction.status).toBe('expired');
+
+    // Konektor webhook Xendit (x-callback-token)
+    const prevXenditToken = config.xenditCallbackToken;
+    config.xenditCallbackToken = 'test-xendit-callback-token';
+    try {
+      const badXendit = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/xendit')
+        .set('x-callback-token', 'wrong-token')
+        .send({ data: { reference_id: checkout15Res.body.transaction.id, status: 'SUCCEEDED' } });
+      expect(badXendit.status).toBe(401);
+
+      const okXendit = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/xendit')
+        .set('x-callback-token', 'test-xendit-callback-token')
+        .send({ data: { reference_id: checkout15Res.body.transaction.id, status: 'SUCCEEDED' } });
+      expect(okXendit.status).toBe(200);
+      expect(okXendit.body.idempotent).toBe(true);
+    } finally {
+      config.xenditCallbackToken = prevXenditToken;
+    }
+
+    // Konektor webhook Midtrans (verifikasi signature SHA-512 & settlement -> paid + idempoten)
+    const prevMidtransKey = config.midtransServerKey;
+    config.midtransServerKey = 'SB-Mid-server-TestKey123';
+    try {
+      await store.createPaymentTransaction({
+        id: 'tx-qris-midtrans-test',
+        userId: authUser.id,
+        userName: 'Giva',
+        userEmail: 'giva@student.itk.ac.id',
+        packageId: 'monthly_15k',
+        amountIdr: 15000,
+        method: 'QRIS',
+        status: 'pending',
+        qrisCode: 'https://api.sandbox.midtrans.com/v2/qris/tx-qris-midtrans-test/qr-code',
+        createdAt: new Date().toISOString(),
+        paidAt: null
+      });
+
+      const badMidtrans = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/midtrans')
+        .send({
+          order_id: 'tx-qris-midtrans-test',
+          status_code: '200',
+          gross_amount: '15000.00',
+          transaction_status: 'settlement',
+          signature_key: '0'.repeat(128)
+        });
+      expect(badMidtrans.status).toBe(401);
+
+      const validSig = crypto
+        .createHash('sha512')
+        .update('tx-qris-midtrans-test20015000.00SB-Mid-server-TestKey123')
+        .digest('hex');
+
+      const okMidtrans = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/midtrans')
+        .send({
+          order_id: 'tx-qris-midtrans-test',
+          status_code: '200',
+          gross_amount: '15000.00',
+          transaction_status: 'settlement',
+          signature_key: validSig
+        });
+      expect(okMidtrans.status).toBe(200);
+      expect(okMidtrans.body.transaction.status).toBe('paid');
+
+      const retryMidtrans = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/midtrans')
+        .send({
+          order_id: 'tx-qris-midtrans-test',
+          status_code: '200',
+          gross_amount: '15000.00',
+          transaction_status: 'settlement',
+          signature_key: validSig
+        });
+      expect(retryMidtrans.status).toBe(200);
+      expect(retryMidtrans.body.idempotent).toBe(true);
+    } finally {
+      config.midtransServerKey = prevMidtransKey;
+    }
 
     const cancelRes = await request(app)
       .post('/api/v1/pro/subscriptions/cancel')
@@ -1109,8 +1270,8 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
       .get('/api/v1/admin/pro/overview')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(overviewRes.status).toBe(200);
-    expect(overviewRes.body.totalRevenueIdr).toBe(15000);
-    expect(overviewRes.body.transactions.length).toBe(1);
+    expect(overviewRes.body.totalRevenueIdr).toBe(30000);
+    expect(overviewRes.body.transactions.length).toBe(4);
 
     const toggleRes = await request(app)
       .patch(`/api/v1/admin/pro/users/${authUser.id}`)
@@ -1452,5 +1613,214 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
     const weekly = computeWeeklyReport(reportState, utcLateMs);
     expect(weekly.estimatedDineOutSpendIdr).toBe(15000);
     expect(weekly.dinedOutCount).toBe(1);
+  });
+
+  it('Workstream 1 Enhancements: pantry kosong awal, validasi budget & weekly-sync, savings breakdown 7 hari, admin place empty menuList & geocode Nominatim', async () => {
+    const userLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    expect(userLogin.status).toBe(200);
+    const userToken = userLogin.body.token as string;
+
+    // 1. Initial Pro state starts with empty pantry & default webPush=true, email=false, telegram=false
+    const initPro = createInitialProState('usr-empty-pantry-check');
+    expect(initPro.pantry).toEqual([]);
+    expect(initPro.mealPlans).toHaveLength(7);
+    expect(initPro.preferences.reminderChannels).toEqual({
+      webPush: true,
+      email: false,
+      telegram: false
+    });
+
+    // 2. Onboarding budget validation rejects unrealistic budgets & invalid dineOutBudgetIdr
+    const lowBudgetRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 50000,
+        dineOutBudgetIdr: 10000,
+        defaultServings: 2,
+        maxCookMinutes: 25
+      });
+    expect(lowBudgetRes.status).toBe(400);
+    expect(lowBudgetRes.body.error).toContain('minimal');
+
+    const dineOutTooHighRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 150000,
+        dineOutBudgetIdr: 150000,
+        defaultServings: 1,
+        maxCookMinutes: 25
+      });
+    expect(dineOutTooHighRes.status).toBe(400);
+    expect(dineOutTooHighRes.body.error).toContain('lebih kecil');
+
+    const cookRemainderTooLowRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 150000,
+        dineOutBudgetIdr: 135000,
+        defaultServings: 1,
+        maxCookMinutes: 25
+      });
+    expect(cookRemainderTooLowRes.status).toBe(400);
+    expect(cookRemainderTooLowRes.body.error).toContain('sisa budget masak sendiri');
+
+    const badServingsRes = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 150000,
+        dineOutBudgetIdr: 50000,
+        defaultServings: 20,
+        maxCookMinutes: 25
+      });
+    expect(badServingsRes.status).toBe(400);
+
+    // Budget-aware meal planner favors affordable recipes on tight budget
+    const tightBudgetState = createInitialProState('usr-tight-budget');
+    tightBudgetState.preferences.weeklyBudgetIdr = 65000;
+    tightBudgetState.preferences.dineOutBudgetIdr = 10000;
+    tightBudgetState.preferences.defaultServings = 1;
+    const tightPlans = generateSevenDayMealPlans(tightBudgetState, getTodayIsoDate());
+    expect(tightPlans[0].estimatedCookCostIdr).toBeLessThanOrEqual(8500);
+
+    // 3. Weekly sync rejects empty detectedIngredients instead of falling back to defaults
+    await request(app)
+      .post('/api/v1/pro/trial/start')
+      .set('Authorization', `Bearer ${userToken}`);
+
+    const emptySyncRes = await request(app)
+      .post('/api/v1/pro/pantry/weekly-sync')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ detectedIngredients: [] });
+    expect(emptySyncRes.status).toBe(400);
+    expect(emptySyncRes.body.error).toContain('minimal satu bahan');
+
+    // 4. Transparent savings breakdown & 7-day window filtering
+    const nowMs = Date.now();
+    const todayIso = getTodayIsoDate(nowMs);
+    const oldDateIso = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const reportCheckState = createInitialProState('usr-savings-check', nowMs);
+    reportCheckState.preferences.defaultServings = 2;
+    reportCheckState.mealPlans[0] = {
+      ...reportCheckState.mealPlans[0],
+      date: todayIso,
+      status: 'cooked',
+      estimatedCookCostIdr: 16000,
+      urgentIngredientsUsed: ['Bayam']
+    };
+    reportCheckState.mealPlans.push({
+      ...reportCheckState.mealPlans[1],
+      id: 'plan-stale-month-old',
+      date: oldDateIso,
+      status: 'cooked',
+      estimatedCookCostIdr: 20000,
+      urgentIngredientsUsed: ['Ayam', 'Tahu']
+    });
+    const report = computeWeeklyReport(reportCheckState, nowMs);
+    expect(report.cookedCount).toBe(1);
+    expect(report.avgWarungPricePerServingIdr).toBe(19000);
+    expect(report.savedFoodUnitValueIdr).toBe(7500);
+    expect(report.urgentSavedCount).toBe(1);
+    expect(report.cookSavingsVsWarungIdr).toBe(19000 * 2 - 16000);
+    expect(report.estimatedSavedFoodValueIdr).toBe(7500);
+    expect(report.estimatedTotalSavingsIdr).toBe(19000 * 2 - 16000 + 7500);
+
+    // 5. Admin add place with empty menuList auto-synthesizes 1 menu item & places newest first
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'admin@bemas.id',
+      password: 'Password123!'
+    });
+    const adminToken = adminLogin.body.token as string;
+
+    const badImgPlace = await request(app)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Warung Foto Tidak Valid',
+        category: 'Warung Makan',
+        address: 'Jl. Soekarno Hatta Km 15, Balikpapan',
+        lat: -1.152,
+        lng: 116.863,
+        operatingHours: '08:00 - 21:00 WITA',
+        featuredMenu: 'Nasi Campur',
+        priceRange: 'Murah',
+        imageUrl: 'ftp://invalid.local/foto.jpg',
+        menuList: []
+      });
+    expect(badImgPlace.status).toBe(400);
+    expect(badImgPlace.body.error).toContain('http:// atau https://');
+
+    const emptyMenuPlace = await request(app)
+      .post('/api/v1/admin/places')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Warung Paling Baru KM 15',
+        category: 'Warung Makan',
+        address: 'Jl. Soekarno Hatta Km 15, Balikpapan',
+        lat: -1.1522,
+        lng: 116.8632,
+        operatingHours: '09:00 - 22:00 WITA',
+        featuredMenu: 'Ayam Penyet Sambal Ijo',
+        priceRange: 'Sedang',
+        imageUrl: '',
+        menuList: []
+      });
+    expect(emptyMenuPlace.status).toBe(201);
+    expect(emptyMenuPlace.body.place.menuList).toHaveLength(1);
+    expect(emptyMenuPlace.body.place.menuList[0]).toMatchObject({
+      name: 'Ayam Penyet Sambal Ijo',
+      price: 28000,
+      description: 'Menu unggulan',
+      isPopular: true
+    });
+
+    const publicPlacesAfterCreate = await request(app).get('/api/v1/places');
+    expect(publicPlacesAfterCreate.status).toBe(200);
+    expect(publicPlacesAfterCreate.body.places[0].id).toBe(emptyMenuPlace.body.place.id);
+
+    // 6. Admin Nominatim Geocode Search & Reverse endpoints (RBAC + structured responses)
+    const forbiddenGeo = await request(app)
+      .get('/api/v1/admin/geocode/search?q=Karang%20Joang')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(forbiddenGeo.status).toBe(403);
+
+    const geoSearchBad = await request(app)
+      .get('/api/v1/admin/geocode/search?q=a')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(geoSearchBad.status).toBe(400);
+
+    const geoSearchOk = await request(app)
+      .get('/api/v1/admin/geocode/search?q=Karang%20Joang')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(geoSearchOk.status).toBe(200);
+    expect(geoSearchOk.body.success).toBe(true);
+    expect(Array.isArray(geoSearchOk.body.results)).toBe(true);
+    expect(geoSearchOk.body.results.length).toBeGreaterThan(0);
+    expect(geoSearchOk.body.results[0]).toEqual(
+      expect.objectContaining({
+        displayName: expect.any(String),
+        lat: expect.any(Number),
+        lng: expect.any(Number)
+      })
+    );
+
+    const geoReverseBad = await request(app)
+      .get('/api/v1/admin/geocode/reverse?lat=999&lng=116.863')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(geoReverseBad.status).toBe(400);
+
+    const geoReverseOk = await request(app)
+      .get('/api/v1/admin/geocode/reverse?lat=-1.1525&lng=116.863')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(geoReverseOk.status).toBe(200);
+    expect(geoReverseOk.body.success).toBe(true);
+    expect(typeof geoReverseOk.body.address).toBe('string');
+    expect(geoReverseOk.body.address.length).toBeGreaterThan(0);
   });
 });

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express, { NextFunction, Request, Response, Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config/env';
@@ -31,6 +32,13 @@ import {
 import { sanitizeText } from '../utils/security';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const QRIS_INVOICE_TTL_MS = 15 * 60 * 1000;
+
+function parseStrictNumber(value: unknown): number {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && value.trim() !== '') return Number(value);
+  return Number.NaN;
+}
 
 function parseOptionalNonNegativeIdr(value: unknown, fallback = 18000): number {
   if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
@@ -58,6 +66,33 @@ export function createProRouter(
       error: 'Terlalu banyak percobaan pengiriman pengingat. Silakan tunggu beberapa menit.'
     }
   });
+
+  const webhookRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'Terlalu banyak permintaan webhook.'
+    }
+  });
+
+  const reconcileTransactionExpiry = async (
+    tx: PaymentTransaction
+  ): Promise<PaymentTransaction> => {
+    if (tx.status !== 'pending') return tx;
+    const createdMs = Date.parse(tx.createdAt);
+    if (!Number.isFinite(createdMs) || Date.now() - createdMs < QRIS_INVOICE_TTL_MS) {
+      return tx;
+    }
+    const updated = await store.updatePaymentTransactionStatus(tx.id, 'expired', null);
+    return updated ?? { ...tx, status: 'expired' };
+  };
+
+  const reconcileTransactionsExpiry = async (
+    txs: PaymentTransaction[]
+  ): Promise<PaymentTransaction[]> => Promise.all(txs.map(reconcileTransactionExpiry));
 
   const loadOrCreateUserState = async (userId: string): Promise<UserProState> => {
     const existing = await store.getProState(userId);
@@ -92,11 +127,12 @@ export function createProRouter(
   router.get('/pro/state', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const userId = req.authUser!.id;
-      const [state, places, transactions] = await Promise.all([
+      const [state, places, rawTransactions] = await Promise.all([
         loadOrCreateUserState(userId),
         store.listPlaces({ includeDeleted: false }),
         store.listPaymentTransactions(userId)
       ]);
+      const transactions = await reconcileTransactionsExpiry(rawTransactions);
       res.json(summarizeUserProOverview(state, places, transactions));
     } catch (err) {
       next(err);
@@ -109,20 +145,69 @@ export function createProRouter(
       const userId = req.authUser!.id;
       const state = await loadOrCreateUserState(userId);
 
-      const weeklyBudgetIdr = Number(req.body?.weeklyBudgetIdr);
-      const dineOutBudgetIdr = Number(req.body?.dineOutBudgetIdr);
-      const defaultServings = Number(req.body?.defaultServings);
-      const maxCookMinutes = Number(req.body?.maxCookMinutes);
+      const weeklyBudgetIdr = parseStrictNumber(req.body?.weeklyBudgetIdr);
+      const dineOutBudgetIdr = parseStrictNumber(req.body?.dineOutBudgetIdr);
+      const defaultServings = parseStrictNumber(req.body?.defaultServings);
+      const maxCookMinutes = parseStrictNumber(req.body?.maxCookMinutes);
 
-      if (!Number.isFinite(weeklyBudgetIdr) || weeklyBudgetIdr < 20000 || weeklyBudgetIdr > 10000000) {
-        res.status(400).json({ success: false, error: 'Budget makan mingguan harus antara Rp 20.000 - Rp 10.000.000.' });
+      if (!Number.isInteger(defaultServings) || defaultServings < 1 || defaultServings > 15) {
+        res.status(400).json({
+          success: false,
+          error: 'Jumlah porsi harus antara 1 sampai 15 orang.'
+        });
         return;
       }
 
-      const safeDineOut =
-        Number.isFinite(dineOutBudgetIdr) && dineOutBudgetIdr >= 0
-          ? Math.min(weeklyBudgetIdr, Math.round(dineOutBudgetIdr))
-          : Math.round(weeklyBudgetIdr * 0.35);
+      const minWeekly = defaultServings * 7 * 7000;
+      if (!Number.isFinite(weeklyBudgetIdr) || weeklyBudgetIdr < minWeekly) {
+        res.status(400).json({
+          success: false,
+          error: `Budget mingguan minimal Rp ${minWeekly.toLocaleString('id-ID')} untuk ${defaultServings} porsi selama 7 hari (min. Rp 7.000/porsi/hari).`
+        });
+        return;
+      }
+      if (weeklyBudgetIdr > 10_000_000) {
+        res.status(400).json({
+          success: false,
+          error: 'Budget mingguan maksimal Rp 10.000.000.'
+        });
+        return;
+      }
+
+      if (!Number.isFinite(dineOutBudgetIdr) || dineOutBudgetIdr < 0) {
+        res.status(400).json({
+          success: false,
+          error: 'Budget makan di luar harus berupa angka valid minimal Rp 0.'
+        });
+        return;
+      }
+
+      const roundedWeekly = Math.round(weeklyBudgetIdr);
+      const roundedDineOut = Math.round(dineOutBudgetIdr);
+      if (roundedDineOut >= roundedWeekly) {
+        res.status(400).json({
+          success: false,
+          error: 'Budget makan di luar harus lebih kecil dari total budget mingguan.'
+        });
+        return;
+      }
+
+      const minCook = defaultServings * 3 * 7000;
+      if (roundedWeekly - roundedDineOut < minCook) {
+        res.status(400).json({
+          success: false,
+          error: `Budget makan di luar terlalu besar sehingga sisa budget masak sendiri tidak mencukupi (minimal sisa Rp ${minCook.toLocaleString('id-ID')}).`
+        });
+        return;
+      }
+
+      if (!Number.isInteger(maxCookMinutes) || maxCookMinutes < 5 || maxCookMinutes > 180) {
+        res.status(400).json({
+          success: false,
+          error: 'Maksimal waktu masak harus antara 5 sampai 180 menit.'
+        });
+        return;
+      }
 
       const restrictions = Array.isArray(req.body?.dietaryRestrictions)
         ? req.body.dietaryRestrictions.map((v: unknown) => sanitizeText(String(v))).filter(Boolean).slice(0, 10)
@@ -153,16 +238,12 @@ export function createProRouter(
         preferences: {
           ...state.preferences,
           onboardingCompleted: true,
-          weeklyBudgetIdr: Math.round(weeklyBudgetIdr),
-          dineOutBudgetIdr: safeDineOut,
-          defaultServings: Number.isFinite(defaultServings) && defaultServings >= 1 && defaultServings <= 20
-            ? Math.round(defaultServings)
-            : 1,
+          weeklyBudgetIdr: roundedWeekly,
+          dineOutBudgetIdr: roundedDineOut,
+          defaultServings,
           dietaryRestrictions: restrictions,
           cookingTools: tools.length > 0 ? tools : ['Satu Kompor'],
-          maxCookMinutes: Number.isFinite(maxCookMinutes) && maxCookMinutes >= 5 && maxCookMinutes <= 180
-            ? Math.round(maxCookMinutes)
-            : 25,
+          maxCookMinutes,
           lastActiveDate: today
         },
         pantry: updatedPantry,
@@ -209,7 +290,39 @@ export function createProRouter(
     }
   });
 
-  // --- F13: Checkout QRIS Sandbox (Bulanan Rp15.000 / Semester Rp59.000) ---
+  const settlePaidTransaction = async (tx: PaymentTransaction) => {
+    const nowMs = Date.now();
+    const paidAt = new Date(nowMs).toISOString();
+    const updatedTx = await store.updatePaymentTransactionStatus(tx.id, 'paid', paidAt);
+    if (!updatedTx) {
+      return null;
+    }
+    const state = await loadOrCreateUserState(tx.userId);
+    const pkg = PACKAGE_PRICING[tx.packageId];
+    const baseExpiry =
+      state.subscriptionEndsAt && state.subscriptionEndsAt > nowMs ? state.subscriptionEndsAt : nowMs;
+
+    const nextState: UserProState = {
+      ...state,
+      planTier: 'pro',
+      subscriptionStatus: 'active',
+      activePackage: pkg.id,
+      subscriptionEndsAt: baseExpiry + pkg.durationDays * DAY_MS,
+      cancelledAt: null,
+      updatedAt: paidAt
+    };
+    await store.saveProState(nextState);
+    const [places, transactions] = await Promise.all([
+      store.listPlaces({ includeDeleted: false }),
+      store.listPaymentTransactions(tx.userId)
+    ]);
+    return {
+      updatedTx,
+      overview: summarizeUserProOverview(nextState, places, transactions, nowMs)
+    };
+  };
+
+  // --- F13: Checkout QRIS (Bulanan Rp15.000 / Semester Rp59.000) ---
   router.post('/pro/subscriptions/checkout', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const user = req.authUser!;
@@ -219,7 +332,105 @@ export function createProRouter(
         return;
       }
       const pkg = PACKAGE_PRICING[rawPkg as keyof typeof PACKAGE_PRICING];
+      const existingTxs = await reconcileTransactionsExpiry(
+        await store.listPaymentTransactions(user.id)
+      );
+      const activePending = existingTxs.filter(t => t.status === 'pending');
+      const samePkgTx = activePending.find(t => t.packageId === pkg.id);
+      if (samePkgTx) {
+        await Promise.all(
+          activePending
+            .filter(t => t.id !== samePkgTx.id)
+            .map(t => store.updatePaymentTransactionStatus(t.id, 'cancelled', null))
+        );
+        res.status(200).json({ success: true, transaction: samePkgTx, reused: true });
+        return;
+      }
+      if (activePending.length > 0) {
+        await Promise.all(
+          activePending.map(t => store.updatePaymentTransactionStatus(t.id, 'cancelled', null))
+        );
+      }
+
       const txId = `tx-qris-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let qrisCode = `BEMAS-QRIS|${pkg.id}|RP${pkg.priceIdr}|${txId}`;
+
+      const getMidtransBaseUrl = () =>
+        config.midtransIsProduction ? 'https://api.midtrans.com' : 'https://api.sandbox.midtrans.com';
+      const getMidtransAuthHeader = () =>
+        `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`;
+
+      if (config.midtransServerKey) {
+        const midtransRes = await fetch(`${getMidtransBaseUrl()}/v2/charge`, {
+          method: 'POST',
+          headers: {
+            Authorization: getMidtransAuthHeader(),
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({
+            payment_type: 'qris',
+            transaction_details: {
+              order_id: txId,
+              gross_amount: pkg.priceIdr
+            },
+            customer_details: {
+              first_name: user.name,
+              email: user.email
+            },
+            custom_expiry: {
+              expiry_duration: 15,
+              unit: 'minute'
+            }
+          })
+        });
+        const midtransData = (await midtransRes.json().catch(() => null)) as {
+          status_code?: string;
+          status_message?: string;
+          qr_string?: string;
+          actions?: Array<{ name?: string; url?: string }>;
+        } | null;
+        const qrActionUrl = midtransData?.actions?.find(a => a.name === 'generate-qr-code')?.url;
+        const resolvedQr = qrActionUrl || midtransData?.qr_string;
+        if (!midtransRes.ok || !resolvedQr || (midtransData?.status_code && !midtransData.status_code.startsWith('2'))) {
+          res.status(502).json({
+            success: false,
+            error: midtransData?.status_message || 'Gagal membuat tagihan QRIS melalui Midtrans.'
+          });
+          return;
+        }
+        qrisCode = resolvedQr;
+      } else if (config.xenditSecretKey) {
+        const authHeader = `Basic ${Buffer.from(`${config.xenditSecretKey}:`).toString('base64')}`;
+        const xenditRes = await fetch('https://api.xendit.co/qr_codes', {
+          method: 'POST',
+          headers: {
+            Authorization: authHeader,
+            'Content-Type': 'application/json',
+            'api-version': '2022-07-31'
+          },
+          body: JSON.stringify({
+            reference_id: txId,
+            type: 'DYNAMIC',
+            currency: 'IDR',
+            amount: pkg.priceIdr,
+            expires_at: new Date(Date.now() + QRIS_INVOICE_TTL_MS).toISOString()
+          })
+        });
+        const xenditData = (await xenditRes.json().catch(() => null)) as {
+          qr_string?: string;
+          message?: string;
+        } | null;
+        if (!xenditRes.ok || !xenditData?.qr_string) {
+          res.status(502).json({
+            success: false,
+            error: xenditData?.message || 'Gagal membuat tagihan QRIS melalui Xendit.'
+          });
+          return;
+        }
+        qrisCode = xenditData.qr_string;
+      }
+
       const tx: PaymentTransaction = {
         id: txId,
         userId: user.id,
@@ -227,9 +438,9 @@ export function createProRouter(
         userEmail: user.email,
         packageId: pkg.id,
         amountIdr: pkg.priceIdr,
-        method: 'QRIS_SANDBOX',
+        method: 'QRIS',
         status: 'pending',
-        qrisCode: `BEMAS-QRIS-SANDBOX|${pkg.id}|RP${pkg.priceIdr}|${txId}`,
+        qrisCode,
         createdAt: new Date().toISOString(),
         paidAt: null
       };
@@ -240,63 +451,362 @@ export function createProRouter(
     }
   });
 
-  router.post('/pro/subscriptions/confirm-sandbox', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  // Polling status transaksi QRIS oleh pemilik transaksi
+  router.get('/pro/subscriptions/transactions/:transactionId', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
-      if (!config.enablePaymentSandbox) {
-        res.status(403).json({
-          success: false,
-          error: 'Konfirmasi QRIS sandbox dinonaktifkan di lingkungan produksi.'
-        });
-        return;
-      }
-
       const userId = req.authUser!.id;
-      const transactionId = typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim() : '';
-      if (!transactionId) {
-        res.status(400).json({ success: false, error: 'ID transaksi wajib disertakan.' });
-        return;
-      }
-
-      const tx = await store.getPaymentTransactionById(transactionId);
+      const tx = await store.getPaymentTransactionById(req.params.transactionId);
       if (!tx || tx.userId !== userId) {
         res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
         return;
       }
-      if (tx.status !== 'pending') {
-        res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau tidak lagi pending.' });
-        return;
+      let reconciledTx = await reconcileTransactionExpiry(tx);
+
+      // Sinkronisasi langsung status Midtrans agar bekerja otomatis meski backend berjalan lokal (tanpa ngrok)
+      if (reconciledTx.status === 'pending' && config.midtransServerKey) {
+        try {
+          const midtransBaseUrl = config.midtransIsProduction
+            ? 'https://api.midtrans.com'
+            : 'https://api.sandbox.midtrans.com';
+          const statusRes = await fetch(
+            `${midtransBaseUrl}/v2/${encodeURIComponent(reconciledTx.id)}/status`,
+            {
+              headers: {
+                Authorization: `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`,
+                Accept: 'application/json'
+              }
+            }
+          );
+          if (statusRes.ok) {
+            const mData = (await statusRes.json().catch(() => null)) as {
+              transaction_status?: string;
+              fraud_status?: string;
+            } | null;
+            const mStatus = String(mData?.transaction_status || '').toLowerCase();
+            if (
+              mStatus === 'settlement' ||
+              (mStatus === 'capture' && String(mData?.fraud_status || '').toLowerCase() !== 'challenge')
+            ) {
+              const settled = await settlePaidTransaction(reconciledTx);
+              if (settled) {
+                res.json({
+                  success: true,
+                  transaction: settled.updatedTx,
+                  overview: settled.overview
+                });
+                return;
+              }
+              const refreshed = await store.getPaymentTransactionById(reconciledTx.id);
+              if (refreshed) reconciledTx = refreshed;
+            } else if (mStatus === 'expire' || mStatus === 'cancel' || mStatus === 'deny') {
+              const mappedStatus =
+                mStatus === 'expire' ? 'expired' : mStatus === 'cancel' ? 'cancelled' : 'failed';
+              const updated = await store.updatePaymentTransactionStatus(reconciledTx.id, mappedStatus, null);
+              if (updated) reconciledTx = updated;
+            }
+          }
+        } catch {
+          // Abaikan error jaringan sementara; lanjutkan dengan status lokal
+        }
       }
 
-      const nowMs = Date.now();
-      const paidAt = new Date(nowMs).toISOString();
-      const updatedTx = await store.updatePaymentTransactionStatus(tx.id, 'paid', paidAt);
+      if (reconciledTx.status === 'paid') {
+        const [state, places, rawTransactions] = await Promise.all([
+          loadOrCreateUserState(userId),
+          store.listPlaces({ includeDeleted: false }),
+          store.listPaymentTransactions(userId)
+        ]);
+        const transactions = await reconcileTransactionsExpiry(rawTransactions);
+        res.json({
+          success: true,
+          transaction: reconciledTx,
+          overview: summarizeUserProOverview(state, places, transactions)
+        });
+        return;
+      }
+      res.json({ success: true, transaction: reconciledTx });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Batalkan tagihan QRIS yang masih pending
+  router.post('/pro/subscriptions/transactions/:transactionId/cancel', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const userId = req.authUser!.id;
+      const tx = await store.getPaymentTransactionById(req.params.transactionId);
+      if (!tx || tx.userId !== userId) {
+        res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
+        return;
+      }
+      const reconciledTx = await reconcileTransactionExpiry(tx);
+      if (reconciledTx.status !== 'pending') {
+        res.status(409).json({
+          success: false,
+          error:
+            reconciledTx.status === 'paid'
+              ? 'Pembayaran sudah berhasil diterima dan tidak dapat dibatalkan.'
+              : reconciledTx.status === 'expired'
+              ? 'Tagihan QRIS sudah kedaluwarsa (batas 15 menit).'
+              : 'Tagihan sudah diproses dan tidak dapat dibatalkan.'
+        });
+        return;
+      }
+      if (config.midtransServerKey) {
+        try {
+          const midtransBaseUrl = config.midtransIsProduction
+            ? 'https://api.midtrans.com'
+            : 'https://api.sandbox.midtrans.com';
+          await fetch(`${midtransBaseUrl}/v2/${encodeURIComponent(reconciledTx.id)}/cancel`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`,
+              Accept: 'application/json'
+            }
+          });
+        } catch {
+          // Tetap batalkan di sistem lokal meski Midtrans cancel gagal/belum terbayar
+        }
+      }
+      const updatedTx = await store.updatePaymentTransactionStatus(reconciledTx.id, 'cancelled', null);
       if (!updatedTx) {
-        res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau tidak lagi pending.' });
+        res.status(409).json({ success: false, error: 'Tagihan sudah diproses dan tidak dapat dibatalkan.' });
         return;
       }
-      const state = await loadOrCreateUserState(userId);
-      const pkg = PACKAGE_PRICING[tx.packageId];
-      const baseExpiry = state.subscriptionEndsAt && state.subscriptionEndsAt > nowMs ? state.subscriptionEndsAt : nowMs;
+      res.json({ success: true, transaction: updatedTx });
+    } catch (err) {
+      next(err);
+    }
+  });
 
-      const nextState: UserProState = {
-        ...state,
-        planTier: 'pro',
-        subscriptionStatus: 'active',
-        activePackage: pkg.id,
-        subscriptionEndsAt: baseExpiry + pkg.durationDays * DAY_MS,
-        cancelledAt: null,
-        updatedAt: paidAt
-      };
-      await store.saveProState(nextState);
+  // Pengguna tidak diizinkan mengonfirmasi pembayaran sendiri
+  router.post('/pro/subscriptions/confirm-sandbox', authenticateJWT, (_req: AuthenticatedRequest, res: Response) => {
+    res.status(403).json({
+      success: false,
+      error: 'Pembayaran QRIS diverifikasi otomatis oleh sistem setelah dana diterima. Anda tidak dapat mengonfirmasi pembayaran secara manual.'
+    });
+  });
 
-      const [places, transactions] = await Promise.all([
-        store.listPlaces({ includeDeleted: false }),
-        store.listPaymentTransactions(userId)
-      ]);
+  // Webhook server-to-server dari Payment Gateway (QRIS Settlement)
+  router.post('/pro/subscriptions/webhook', webhookRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const configuredSecret = config.paymentWebhookSecret;
+      if (!configuredSecret) {
+        res.status(503).json({ success: false, error: 'Webhook pembayaran belum dikonfigurasi.' });
+        return;
+      }
+      const providedSecret = String(req.header('x-webhook-secret') || '').trim();
+      const expectedBuf = Buffer.from(configuredSecret, 'utf8');
+      const providedBuf = Buffer.from(providedSecret, 'utf8');
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        res.status(401).json({ success: false, error: 'Tanda tangan webhook tidak valid.' });
+        return;
+      }
+
+      const transactionId = typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim() : '';
+      const rawStatus = req.body?.status;
+      if (!transactionId || (rawStatus !== 'paid' && rawStatus !== 'failed')) {
+        res.status(400).json({ success: false, error: 'Payload webhook wajib menyertakan transactionId dan status (paid/failed).' });
+        return;
+      }
+
+      const rawTx = await store.getPaymentTransactionById(transactionId);
+      if (!rawTx) {
+        res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
+        return;
+      }
+
+      const providedAmountRaw =
+        req.body?.amountIdr !== undefined
+          ? req.body.amountIdr
+          : req.body?.grossAmount !== undefined
+          ? req.body.grossAmount
+          : req.body?.gross_amount;
+      if (providedAmountRaw !== undefined) {
+        const providedAmount = Number(providedAmountRaw);
+        if (!Number.isFinite(providedAmount) || Math.round(providedAmount) !== rawTx.amountIdr) {
+          res.status(400).json({ success: false, error: 'Nominal pembayaran tidak sesuai dengan tagihan.' });
+          return;
+        }
+      }
+
+      const tx = await reconcileTransactionExpiry(rawTx);
+      if (rawStatus === 'paid' && tx.status === 'paid') {
+        res.status(200).json({ success: true, idempotent: true, transaction: tx });
+        return;
+      }
+      if (tx.status !== 'pending') {
+        res.status(409).json({
+          success: false,
+          error:
+            tx.status === 'expired'
+              ? 'Tagihan QRIS sudah kedaluwarsa (melewati batas 15 menit).'
+              : 'Transaksi sudah diproses sebelumnya.'
+        });
+        return;
+      }
+
+      if (rawStatus === 'failed') {
+        const failedTx = await store.updatePaymentTransactionStatus(tx.id, 'failed', null);
+        res.json({ success: true, transaction: failedTx });
+        return;
+      }
+
+      const settled = await settlePaidTransaction(tx);
+      if (!settled) {
+        const latest = await store.getPaymentTransactionById(tx.id);
+        if (latest?.status === 'paid') {
+          res.status(200).json({ success: true, idempotent: true, transaction: latest });
+          return;
+        }
+        res.status(409).json({ success: false, error: 'Transaksi sudah diproses sebelumnya.' });
+        return;
+      }
       res.json({
-        ...summarizeUserProOverview(nextState, places, transactions, nowMs),
-        paidTransaction: updatedTx
+        success: true,
+        transaction: settled.updatedTx,
+        overview: settled.overview
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Webhook resmi dari Xendit QRIS (menggunakan header x-callback-token)
+  router.post('/pro/subscriptions/webhook/xendit', webhookRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const expectedToken = config.xenditCallbackToken;
+      if (!expectedToken) {
+        res.status(503).json({ success: false, error: 'Xendit callback token belum dikonfigurasi.' });
+        return;
+      }
+      const providedToken = String(req.header('x-callback-token') || '').trim();
+      const expectedBuf = Buffer.from(expectedToken, 'utf8');
+      const providedBuf = Buffer.from(providedToken, 'utf8');
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        res.status(401).json({ success: false, error: 'Callback token Xendit tidak valid.' });
+        return;
+      }
+
+      const payload = (req.body?.data && typeof req.body.data === 'object' ? req.body.data : req.body) as Record<string, unknown>;
+      const transactionId = String(payload?.reference_id ?? payload?.external_id ?? '').trim();
+      const rawStatus = String(payload?.status ?? '').trim().toUpperCase();
+      if (!transactionId) {
+        res.status(400).json({ success: false, error: 'reference_id tidak ditemukan pada payload Xendit.' });
+        return;
+      }
+
+      const rawTx = await store.getPaymentTransactionById(transactionId);
+      if (!rawTx) {
+        res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
+        return;
+      }
+
+      const tx = await reconcileTransactionExpiry(rawTx);
+      if (rawStatus === 'SUCCEEDED' || rawStatus === 'COMPLETED' || rawStatus === 'PAID') {
+        if (tx.status === 'paid') {
+          res.status(200).json({ success: true, idempotent: true, transaction: tx });
+          return;
+        }
+        if (tx.status !== 'pending') {
+          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau kedaluwarsa.' });
+          return;
+        }
+        const settled = await settlePaidTransaction(tx);
+        if (!settled) {
+          res.status(200).json({ success: true, idempotent: true });
+          return;
+        }
+        res.status(200).json({ success: true, transaction: settled.updatedTx });
+        return;
+      }
+
+      if ((rawStatus === 'FAILED' || rawStatus === 'EXPIRED') && tx.status === 'pending') {
+        await store.updatePaymentTransactionStatus(
+          tx.id,
+          rawStatus === 'EXPIRED' ? 'expired' : 'failed',
+          null
+        );
+      }
+      res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Webhook resmi dari Midtrans (verifikasi signature SHA-512)
+  router.post('/pro/subscriptions/webhook/midtrans', webhookRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const serverKey = config.midtransServerKey;
+      if (!serverKey) {
+        res.status(503).json({ success: false, error: 'Midtrans server key belum dikonfigurasi.' });
+        return;
+      }
+
+      const orderId = typeof req.body?.order_id === 'string' ? req.body.order_id.trim() : '';
+      const statusCode = String(req.body?.status_code ?? '').trim();
+      const grossAmountRaw = String(req.body?.gross_amount ?? '').trim();
+      const signatureKey = typeof req.body?.signature_key === 'string' ? req.body.signature_key.trim().toLowerCase() : '';
+      const txStatus = String(req.body?.transaction_status ?? '').trim().toLowerCase();
+      const fraudStatus = String(req.body?.fraud_status ?? '').trim().toLowerCase();
+
+      if (!orderId || !statusCode || !grossAmountRaw || !signatureKey || !txStatus) {
+        res.status(400).json({ success: false, error: 'Payload notifikasi Midtrans tidak lengkap.' });
+        return;
+      }
+
+      const expectedSig = crypto
+        .createHash('sha512')
+        .update(`${orderId}${statusCode}${grossAmountRaw}${serverKey}`)
+        .digest('hex')
+        .toLowerCase();
+      const expectedBuf = Buffer.from(expectedSig, 'utf8');
+      const providedBuf = Buffer.from(signatureKey, 'utf8');
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        res.status(401).json({ success: false, error: 'Signature key Midtrans tidak valid.' });
+        return;
+      }
+
+      const rawTx = await store.getPaymentTransactionById(orderId);
+      if (!rawTx) {
+        res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
+        return;
+      }
+
+      const parsedGross = Number(grossAmountRaw);
+      if (!Number.isFinite(parsedGross) || Math.round(parsedGross) !== rawTx.amountIdr) {
+        res.status(400).json({ success: false, error: 'Nominal pembayaran Midtrans tidak sesuai dengan tagihan.' });
+        return;
+      }
+
+      const tx = await reconcileTransactionExpiry(rawTx);
+      const isPaidStatus = txStatus === 'settlement' || (txStatus === 'capture' && fraudStatus !== 'challenge');
+
+      if (isPaidStatus) {
+        if (tx.status === 'paid') {
+          res.status(200).json({ success: true, idempotent: true, transaction: tx });
+          return;
+        }
+        if (tx.status !== 'pending') {
+          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau kedaluwarsa.' });
+          return;
+        }
+        const settled = await settlePaidTransaction(tx);
+        if (!settled) {
+          res.status(200).json({ success: true, idempotent: true });
+          return;
+        }
+        res.status(200).json({ success: true, transaction: settled.updatedTx });
+        return;
+      }
+
+      if ((txStatus === 'expire' || txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'failure') && tx.status === 'pending') {
+        const mappedStatus =
+          txStatus === 'expire' ? 'expired' : txStatus === 'cancel' ? 'cancelled' : 'failed';
+        await store.updatePaymentTransactionStatus(tx.id, mappedStatus, null);
+      }
+
+      res.status(200).json({ success: true });
     } catch (err) {
       next(err);
     }
@@ -543,16 +1053,31 @@ export function createProRouter(
       const rawNames: string[] = Array.isArray(req.body?.detectedIngredients)
         ? req.body.detectedIngredients.map((v: unknown) => sanitizeText(String(v))).filter(Boolean)
         : [];
+      if (rawNames.length === 0) {
+        res.status(400).json({
+          success: false,
+          error: 'Masukkan minimal satu bahan kulkas untuk disinkronkan.'
+        });
+        return;
+      }
+
       const nowMs = Date.now();
       const nextPantry = upsertIngredientsIntoPantry(
         [],
-        (rawNames.length > 0 ? rawNames : ['Telur Ayam', 'Tahu Putih', 'Bawang Putih']).map(name => ({
+        rawNames.map(name => ({
           name,
           quantityLevel: 'full' as const,
           source: 'photo' as const
         })),
         nowMs
       );
+      if (nextPantry.length === 0) {
+        res.status(400).json({
+          success: false,
+          error: 'Masukkan minimal satu bahan kulkas untuk disinkronkan.'
+        });
+        return;
+      }
 
       const today = getTodayIsoDate(nowMs);
       const nextState: UserProState = {
@@ -929,11 +1454,12 @@ export function createProRouter(
     requireRole('admin'),
     async (_req: Request, res: Response, next: NextFunction) => {
       try {
-        const [users, states, transactions] = await Promise.all([
+        const [users, states, rawTransactions] = await Promise.all([
           store.listUsers(),
           store.listAllProStates(),
           store.listPaymentTransactions()
         ]);
+        const transactions = await reconcileTransactionsExpiry(rawTransactions);
         const stateByUser = new Map(states.map(s => [s.userId, reconcileProStateOnLoad(s)]));
         const subscribers = users.map(u => {
           const st = stateByUser.get(u.id);
@@ -1009,6 +1535,44 @@ export function createProRouter(
 
         await store.saveProState(nextState);
         res.json({ success: true, state: nextState });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/pro/transactions/:transactionId/settle',
+    authenticateJWT,
+    requireRole('admin'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const rawTx = await store.getPaymentTransactionById(req.params.transactionId);
+        if (!rawTx) {
+          res.status(404).json({ success: false, error: 'Transaksi pembayaran tidak ditemukan.' });
+          return;
+        }
+        const tx = await reconcileTransactionExpiry(rawTx);
+        if (tx.status !== 'pending') {
+          res.status(409).json({
+            success: false,
+            error:
+              tx.status === 'expired'
+                ? 'Tagihan QRIS sudah kedaluwarsa (melewati batas 15 menit).'
+                : 'Transaksi sudah diproses atau tidak lagi pending.'
+          });
+          return;
+        }
+        const settled = await settlePaidTransaction(tx);
+        if (!settled) {
+          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau tidak lagi pending.' });
+          return;
+        }
+        res.json({
+          success: true,
+          transaction: settled.updatedTx,
+          overview: settled.overview
+        });
       } catch (err) {
         next(err);
       }

@@ -261,8 +261,8 @@ export interface PaymentTransaction {
   userEmail: string;
   packageId: 'monthly_15k' | 'semester_59k';
   amountIdr: number;
-  method: 'QRIS_SANDBOX';
-  status: 'pending' | 'paid' | 'failed' | 'cancelled';
+  method: 'QRIS' | 'QRIS_SANDBOX';
+  status: 'pending' | 'paid' | 'failed' | 'cancelled' | 'expired';
   qrisCode: string;
   createdAt: string;
   paidAt: string | null;
@@ -286,6 +286,10 @@ export interface ProWeeklyReport {
   cookedCount: number;
   dinedOutCount: number;
   skippedCount: number;
+  cookSavingsVsWarungIdr: number;
+  avgWarungPricePerServingIdr: number;
+  urgentSavedCount: number;
+  savedFoodUnitValueIdr: number;
   estimatedSavedFoodValueIdr: number;
   estimatedTotalSavingsIdr: number;
 }

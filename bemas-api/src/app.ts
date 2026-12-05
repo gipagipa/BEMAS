@@ -76,6 +76,135 @@ function isValidGeminiModelName(model: unknown): model is string {
 const ALLOWED_GEMINI_VERSIONS = new Set(['v1beta', 'v1']);
 const DUMMY_BCRYPT_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
+interface BalikpapanGeocodeArea {
+  shortName: string;
+  areaLabel: string;
+  displayName: string;
+  lat: number;
+  lng: number;
+  keywords: string[];
+}
+
+const BALIKPAPAN_GEOCODE_AREAS: BalikpapanGeocodeArea[] = [
+  {
+    shortName: 'Karang Joang',
+    areaLabel: 'Balikpapan Utara',
+    displayName: 'Karang Joang, Balikpapan Utara, Kalimantan Timur',
+    lat: -1.1525,
+    lng: 116.863,
+    keywords: ['karang joang', 'soekarno hatta', 'km 15', 'km 14', 'km 13', 'balikpapan utara']
+  },
+  {
+    shortName: 'Kampus ITK',
+    areaLabel: 'Karang Joang, Balikpapan Utara',
+    displayName: 'Institut Teknologi Kalimantan (ITK), Karang Joang, Balikpapan Utara',
+    lat: -1.1501,
+    lng: 116.8617,
+    keywords: ['itk', 'institut teknologi kalimantan', 'kampus', 'karang joang', 'sei wain']
+  },
+  {
+    shortName: 'Klandasan',
+    areaLabel: 'Balikpapan Kota',
+    displayName: 'Klandasan, Balikpapan Kota, Kalimantan Timur',
+    lat: -1.275,
+    lng: 116.8355,
+    keywords: ['klandasan', 'jendral sudirman', 'sudirman', 'balikpapan kota']
+  },
+  {
+    shortName: 'Balikpapan Baru',
+    areaLabel: 'Balikpapan Selatan',
+    displayName: 'Balikpapan Baru, Balikpapan Selatan, Kalimantan Timur',
+    lat: -1.2395,
+    lng: 116.8625,
+    keywords: ['balikpapan baru', 'bb', 'mall fantasy', 'balikpapan selatan']
+  },
+  {
+    shortName: 'Gunung Sari',
+    areaLabel: 'Balikpapan Tengah',
+    displayName: 'Gunung Sari, Balikpapan Tengah, Kalimantan Timur',
+    lat: -1.2585,
+    lng: 116.835,
+    keywords: ['gunung sari', 'balikpapan tengah', 'ahmad yani']
+  },
+  {
+    shortName: 'Sepinggan',
+    areaLabel: 'Balikpapan Selatan',
+    displayName: 'Sepinggan, Balikpapan Selatan, Kalimantan Timur',
+    lat: -1.257,
+    lng: 116.893,
+    keywords: ['sepinggan', 'bandara', 'marsma iswahyudi', 'balikpapan selatan']
+  },
+  {
+    shortName: 'Manggar',
+    areaLabel: 'Balikpapan Timur',
+    displayName: 'Manggar, Balikpapan Timur, Kalimantan Timur',
+    lat: -1.2135,
+    lng: 116.974,
+    keywords: ['manggar', 'pantai manggar', 'mulawarman', 'balikpapan timur']
+  },
+  {
+    shortName: 'Damai',
+    areaLabel: 'Balikpapan Kota',
+    displayName: 'Damai, Balikpapan Kota, Kalimantan Timur',
+    lat: -1.2665,
+    lng: 116.854,
+    keywords: ['damai', 'mt haryono', 'bsb', 'balikpapan kota']
+  },
+  {
+    shortName: 'Pasar Baru',
+    areaLabel: 'Balikpapan Kota',
+    displayName: 'Pasar Baru, Klandasan Ilir, Balikpapan Kota',
+    lat: -1.274,
+    lng: 116.846,
+    keywords: ['pasar baru', 'klandasan ilir', 'balikpapan kota']
+  }
+];
+
+function findLocalBalikpapanMatches(query: string): Array<{ displayName: string; lat: number; lng: number }> {
+  const lower = query.toLowerCase().trim();
+  const tokens = lower.split(/[\s,]+/).filter(t => t.length >= 2);
+  const scored = BALIKPAPAN_GEOCODE_AREAS.map(area => {
+    const haystack = `${area.displayName} ${area.keywords.join(' ')}`.toLowerCase();
+    let score = 0;
+    if (haystack.includes(lower)) score += 10;
+    for (const tok of tokens) {
+      if (haystack.includes(tok)) score += 2;
+    }
+    return { area, score };
+  })
+    .filter(entry => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5)
+    .map(({ area }) => ({
+      displayName: area.displayName,
+      lat: area.lat,
+      lng: area.lng
+    }));
+
+  if (scored.length > 0) return scored;
+  return BALIKPAPAN_GEOCODE_AREAS.slice(0, 3).map(area => ({
+    displayName: area.displayName,
+    lat: area.lat,
+    lng: area.lng
+  }));
+}
+
+function buildFallbackReverseAddress(lat: number, lng: number): string {
+  let nearest: BalikpapanGeocodeArea | null = null;
+  let minDist = Number.POSITIVE_INFINITY;
+  for (const area of BALIKPAPAN_GEOCODE_AREAS) {
+    const dist = calculateHaversineKm(lat, lng, area.lat, area.lng);
+    if (dist < minDist) {
+      minDist = dist;
+      nearest = area;
+    }
+  }
+  if (nearest && minDist <= 5) {
+    return `Sekitar ${nearest.shortName}, ${nearest.areaLabel}`;
+  }
+  return `Sekitar Balikpapan (${lat.toFixed(5)}, ${lng.toFixed(5)})`;
+}
+
 function parseQueryNumber(val: unknown): number | null {
   if (typeof val !== 'string' || val.trim() === '') return null;
   const parsed = Number(val);
@@ -117,21 +246,64 @@ const menuItemSchema = z.object({
 });
 
 const createPlaceSchema = z.object({
-  name: z.string().trim().min(2, 'Nama tempat minimal 2 karakter').max(160),
-  category: z.enum(VALID_PLACE_CATEGORIES),
-  address: z.string().trim().min(4, 'Alamat wajib diisi').max(255),
+  name: z
+    .string({ required_error: 'Nama tempat wajib diisi.' })
+    .trim()
+    .min(2, 'Nama tempat minimal 2 karakter.')
+    .max(160, 'Nama tempat maksimal 160 karakter.'),
+  category: z.enum(VALID_PLACE_CATEGORIES, {
+    errorMap: () => ({ message: 'Kategori tempat kuliner tidak valid.' })
+  }),
+  address: z
+    .string({ required_error: 'Alamat wajib diisi.' })
+    .trim()
+    .min(4, 'Alamat minimal 4 karakter.')
+    .max(255, 'Alamat maksimal 255 karakter.'),
   lat: strictFiniteNumber('Format koordinat latitude/longitude tidak valid.'),
   lng: strictFiniteNumber('Format koordinat latitude/longitude tidak valid.'),
-  operatingHours: z.string().trim().min(3).max(100),
+  operatingHours: z
+    .string({ required_error: 'Jam operasional wajib diisi.' })
+    .trim()
+    .min(3, 'Jam operasional minimal 3 karakter.')
+    .max(100, 'Jam operasional maksimal 100 karakter.'),
   phone: z.string().max(40).optional(),
-  featuredMenu: z.string().trim().min(2, 'Menu unggulan wajib diisi').max(255),
-  priceRange: z.enum(VALID_PRICE_RANGES),
-  imageUrl: z.string().max(512).optional(),
+  featuredMenu: z
+    .string({ required_error: 'Menu unggulan wajib diisi.' })
+    .trim()
+    .min(2, 'Menu unggulan minimal 2 karakter.')
+    .max(255, 'Menu unggulan maksimal 255 karakter.'),
+  priceRange: z.enum(VALID_PRICE_RANGES, {
+    errorMap: () => ({ message: 'Rentang harga tidak valid.' })
+  }),
+  imageUrl: z
+    .string()
+    .max(512, 'URL foto maksimal 512 karakter.')
+    .optional()
+    .refine(
+      val => {
+        if (val === undefined) return true;
+        const trimmed = val.trim();
+        if (!trimmed) return true;
+        try {
+          const parsed = new URL(trimmed);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Format URL foto harus diawali http:// atau https://.' }
+    ),
   isVerified: z.boolean().optional().default(true),
-  menuList: z.array(menuItemSchema).min(1, 'Minimal 1 item menu wajib diisi')
+  menuList: z.array(menuItemSchema).optional().default([])
 });
 
-const updatePlaceSchema = createPlaceSchema.partial();
+const updatePlaceSchema = createPlaceSchema
+  .omit({ isVerified: true, menuList: true })
+  .partial()
+  .extend({
+    isVerified: z.boolean().optional(),
+    menuList: z.array(menuItemSchema).optional()
+  });
 
 const createReportSchema = z.object({
   name: z.string().trim().min(2, 'Nama pelapor minimal 2 karakter').max(120),
@@ -829,6 +1001,19 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           return;
         }
         const id = `place-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const featuredMenu = sanitizeText(data.featuredMenu);
+        const menuList =
+          data.menuList.length > 0
+            ? normalizeMenuItems(data.menuList, id)
+            : [
+                {
+                  id: `${id}-m-${Date.now()}-0`,
+                  name: featuredMenu,
+                  price: data.priceRange === 'Mahal' ? 55000 : data.priceRange === 'Sedang' ? 28000 : 15000,
+                  description: 'Menu unggulan',
+                  isPopular: true
+                }
+              ];
         const created = await store.createPlace({
           id,
           name: sanitizeText(data.name),
@@ -838,11 +1023,11 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           lng: data.lng,
           operatingHours: sanitizeText(data.operatingHours),
           phone: data.phone ? sanitizeText(data.phone) : undefined,
-          featuredMenu: sanitizeText(data.featuredMenu),
+          featuredMenu,
           priceRange: data.priceRange,
           imageUrl: sanitizeImageUrl(data.imageUrl),
           isVerified: Boolean(data.isVerified),
-          menuList: normalizeMenuItems(data.menuList, id)
+          menuList
         });
         res.status(201).json({ success: true, place: created });
       } catch (err) {
@@ -993,6 +1178,143 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           error: err instanceof Error ? err.message : 'Gagal mengambil data dari OpenStreetMap.'
         });
       }
+    }
+  );
+
+  // --- Admin Helper: Server-Side Nominatim Geocode Search & Reverse ---
+  app.get(
+    '/api/v1/admin/geocode/search',
+    authenticateJWT,
+    requireRole('admin'),
+    async (req: Request, res: Response) => {
+      const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q).trim() : '';
+      if (q.length < 2) {
+        res.status(400).json({
+          success: false,
+          error: 'Masukkan minimal 2 karakter kata kunci lokasi.'
+        });
+        return;
+      }
+
+      const qWithBalikpapan = /balikpapan/i.test(q) ? q : `${q}, Balikpapan`;
+      if (config.nodeEnv !== 'test') {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        try {
+          const upstream = await fetch(
+            `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=id&q=${encodeURIComponent(
+              qWithBalikpapan
+            )}`,
+            {
+              headers: {
+                'User-Agent': 'BEMAS-GIS-Admin/1.0',
+                Accept: 'application/json'
+              },
+              signal: controller.signal
+            }
+          );
+          if (upstream.ok) {
+            const payload = (await upstream.json().catch(() => null)) as
+              | Array<{ display_name?: unknown; lat?: unknown; lon?: unknown }>
+              | null;
+            if (Array.isArray(payload)) {
+              const results = payload
+                .map(item => {
+                  const lat = Number(item?.lat);
+                  const lng = Number(item?.lon);
+                  const displayName =
+                    typeof item?.display_name === 'string' ? sanitizeText(item.display_name) : '';
+                  if (!displayName || !isValidCoordinate(lat, lng)) return null;
+                  return { displayName, lat, lng };
+                })
+                .filter((x): x is { displayName: string; lat: number; lng: number } => x !== null);
+              if (results.length > 0) {
+                res.json({ success: true, results });
+                return;
+              }
+            }
+          }
+        } catch {
+          // Fallback ke daftar area lokal Balikpapan saat offline/timeout
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      res.json({
+        success: true,
+        results: findLocalBalikpapanMatches(q)
+      });
+    }
+  );
+
+  app.get(
+    '/api/v1/admin/geocode/reverse',
+    authenticateJWT,
+    requireRole('admin'),
+    async (req: Request, res: Response) => {
+      const lat = parseQueryNumber(req.query.lat);
+      const lng = parseQueryNumber(req.query.lng);
+      if (lat === null || lng === null || !isValidCoordinate(lat, lng)) {
+        res.status(400).json({
+          success: false,
+          error: 'Parameter koordinat latitude/longitude tidak valid.'
+        });
+        return;
+      }
+
+      if (config.nodeEnv !== 'test') {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        try {
+          const upstream = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`,
+            {
+              headers: {
+                'User-Agent': 'BEMAS-GIS-Admin/1.0',
+                Accept: 'application/json'
+              },
+              signal: controller.signal
+            }
+          );
+          if (upstream.ok) {
+            const payload = (await upstream.json().catch(() => null)) as {
+              display_name?: unknown;
+              address?: Record<string, unknown>;
+            } | null;
+            if (payload) {
+              const addr = payload.address ?? {};
+              const parts = [
+                addr.road,
+                addr.suburb || addr.village || addr.neighbourhood,
+                addr.city_district || addr.district,
+                addr.city || addr.town
+              ]
+                .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                .map(v => sanitizeText(v));
+              const formatted =
+                parts.length > 0
+                  ? parts.join(', ')
+                  : typeof payload.display_name === 'string'
+                  ? sanitizeText(payload.display_name)
+                  : '';
+              if (formatted) {
+                res.json({ success: true, address: formatted });
+                return;
+              }
+            }
+          }
+        } catch {
+          // Fallback ke wilayah Balikpapan terdekat saat offline/timeout
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      res.json({
+        success: true,
+        address: buildFallbackReverseAddress(lat, lng)
+      });
     }
   );
 

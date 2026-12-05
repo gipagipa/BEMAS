@@ -270,24 +270,6 @@ export function getTierLimits(planTier: PlanTier): ProLimits {
 export function createInitialProState(userId: string, nowMs = Date.now()): UserProState {
   const today = getTodayIsoDate(nowMs);
   const month = getMonthKey(nowMs);
-  const basePantry: PantryItem[] = [
-    {
-      id: `pan-init-1`,
-      name: 'Telur Ayam',
-      quantityLevel: 'full',
-      estimatedExpiryAt: nowMs + 14 * DAY_MS,
-      source: 'manual',
-      updatedAt: new Date(nowMs).toISOString()
-    },
-    {
-      id: `pan-init-2`,
-      name: 'Tahu Putih',
-      quantityLevel: 'full',
-      estimatedExpiryAt: nowMs + 3 * DAY_MS,
-      source: 'manual',
-      updatedAt: new Date(nowMs).toISOString()
-    }
-  ];
 
   const initial: UserProState = {
     userId,
@@ -308,7 +290,7 @@ export function createInitialProState(userId: string, nowMs = Date.now()): UserP
       maxCookMinutes: 25,
       reminderChannels: {
         webPush: true,
-        email: true,
+        email: false,
         telegram: false
       },
       lastActiveDate: today
@@ -319,7 +301,7 @@ export function createInitialProState(userId: string, nowMs = Date.now()): UserP
       monthlyPhotoMonth: month,
       monthlyPhotosUsed: 0
     },
-    pantry: basePantry,
+    pantry: [],
     mealPlans: [],
     shoppingList: [],
     dineOutLogs: [],
@@ -431,6 +413,25 @@ function pickRecipeSeedForDay(
 
     if (!usedSeedIds.has(seed.id)) score += 120;
     else score -= 120;
+
+    // Utamakan resep yang sesuai target budget masak harian agar rencana makan tetap realistis
+    const dailyCookBudget = Math.round(
+      Math.max(0, state.preferences.weeklyBudgetIdr - state.preferences.dineOutBudgetIdr) / 7
+    );
+    const estimatedSeedCost = Math.round(
+      seed.estimatedCostIdr * Math.max(1, (state.preferences.defaultServings || 1) * 0.85)
+    );
+    if (dailyCookBudget > 0) {
+      if (estimatedSeedCost <= dailyCookBudget) {
+        score += 20;
+        if (estimatedSeedCost <= dailyCookBudget * 0.85) {
+          score += 10;
+        }
+      } else {
+        const overRatio = (estimatedSeedCost - dailyCookBudget) / dailyCookBudget;
+        score -= Math.min(60, Math.round(overRatio * 45) + 15);
+      }
+    }
 
     const urgentMatched: string[] = [];
     for (const pItem of activePantry) {
@@ -797,6 +798,7 @@ export function buildReminders(state: UserProState, nowMs = Date.now()): ProRemi
 export function computeWeeklyReport(state: UserProState, nowMs = Date.now()): ProWeeklyReport {
   const today = getTodayIsoDate(nowMs);
   const windowStart = addDaysIsoDate(today, -6);
+  const windowEnd = addDaysIsoDate(today, 6);
   const recentDineOutLogs = state.dineOutLogs.filter(log => {
     const logMs = Date.parse(log.loggedAt);
     if (!Number.isFinite(logMs)) return false;
@@ -804,9 +806,10 @@ export function computeWeeklyReport(state: UserProState, nowMs = Date.now()): Pr
     return logDate >= windowStart && logDate <= today;
   });
 
-  const cookedPlans = state.mealPlans.filter(p => p.status === 'cooked');
-  const dinedOutPlans = state.mealPlans.filter(p => p.status === 'dined_out');
-  const skippedPlans = state.mealPlans.filter(p => p.status === 'skipped');
+  const activePlans = state.mealPlans.filter(p => p.date >= windowStart && p.date <= windowEnd);
+  const cookedPlans = activePlans.filter(p => p.status === 'cooked');
+  const dinedOutPlans = activePlans.filter(p => p.status === 'dined_out');
+  const skippedPlans = activePlans.filter(p => p.status === 'skipped');
 
   const estimatedCookSpendIdr = cookedPlans.reduce((sum, p) => sum + p.estimatedCookCostIdr, 0);
   const logsSpend = recentDineOutLogs.reduce((sum, l) => sum + l.estimatedCostIdr, 0);
@@ -817,11 +820,13 @@ export function computeWeeklyReport(state: UserProState, nowMs = Date.now()): Pr
   const estimatedRemainingWeeklyBudgetIdr = Math.max(0, state.preferences.weeklyBudgetIdr - totalSpend);
   const estimatedRemainingDineOutBudgetIdr = Math.max(0, state.preferences.dineOutBudgetIdr - estimatedDineOutSpendIdr);
 
+  const avgWarungPricePerServingIdr = 19000;
+  const savedFoodUnitValueIdr = 7500;
   const urgentSavedCount = cookedPlans.reduce((sum, p) => sum + p.urgentIngredientsUsed.length, 0);
-  const estimatedSavedFoodValueIdr = urgentSavedCount * 7500;
-  const avgWarungPricePerMeal = 19000;
-  const cookSavingsVsWarung = cookedPlans.reduce(
-    (sum, p) => sum + Math.max(0, avgWarungPricePerMeal * state.preferences.defaultServings - p.estimatedCookCostIdr),
+  const estimatedSavedFoodValueIdr = urgentSavedCount * savedFoodUnitValueIdr;
+  const cookSavingsVsWarungIdr = cookedPlans.reduce(
+    (sum, p) =>
+      sum + Math.max(0, avgWarungPricePerServingIdr * state.preferences.defaultServings - p.estimatedCookCostIdr),
     0
   );
 
@@ -836,8 +841,12 @@ export function computeWeeklyReport(state: UserProState, nowMs = Date.now()): Pr
     cookedCount: cookedPlans.length,
     dinedOutCount: Math.max(dinedOutPlans.length, recentDineOutLogs.length),
     skippedCount: skippedPlans.length,
+    cookSavingsVsWarungIdr,
+    avgWarungPricePerServingIdr,
+    urgentSavedCount,
+    savedFoodUnitValueIdr,
     estimatedSavedFoodValueIdr,
-    estimatedTotalSavingsIdr: cookSavingsVsWarung + estimatedSavedFoodValueIdr
+    estimatedTotalSavingsIdr: cookSavingsVsWarungIdr + estimatedSavedFoodValueIdr
   };
 }
 
