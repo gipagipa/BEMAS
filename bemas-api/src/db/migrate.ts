@@ -220,7 +220,7 @@ export async function seedInitialData(pool: Pool, defaultPassword: string): Prom
       await conn.beginTransaction();
       for (const place of INITIAL_PLACES) {
         await conn.query(
-          `INSERT INTO culinary_places
+          `INSERT IGNORE INTO culinary_places
            (id, name, category, address, lat, lng, operating_hours, phone, rating, reviews_count, image_url, featured_menu, price_range, is_verified, deleted_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
           [
@@ -243,7 +243,7 @@ export async function seedInitialData(pool: Pool, defaultPassword: string): Prom
         for (let idx = 0; idx < place.menuList.length; idx++) {
           const menu = place.menuList[idx];
           await conn.query(
-            `INSERT INTO culinary_menus (id, place_id, name, price, description, is_popular, sort_order)
+            `INSERT IGNORE INTO culinary_menus (id, place_id, name, price, description, is_popular, sort_order)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
             [
               menu.id,
