@@ -15,6 +15,12 @@ import {
   UserProState
 } from '../types';
 import { DEFAULT_USERS, INITIAL_PLACES } from './initialSeedData';
+import {
+  createInitialProStateForUser,
+  getTierLimits,
+  getTodayIsoDate,
+  reconcileProStateOnLoad
+} from '../services/proKitchenService';
 import { hashPassword } from '../utils/security';
 
 export interface CreatePlaceInput {
@@ -103,6 +109,11 @@ export interface BemasDataStore {
   // BEMAS Pro State & Sandbox Transactions (F1-F14)
   getProState(userId: string): Promise<UserProState | null>;
   saveProState(state: UserProState): Promise<UserProState>;
+  reserveAiQuotaSlot(
+    userId: string,
+    nowMs?: number
+  ): Promise<{ allowed: boolean; dailyAiUsed: number; dailyAiLimit: number }>;
+  releaseAiQuotaSlot(userId: string, nowMs?: number): Promise<void>;
   listAllProStates(): Promise<UserProState[]>;
   listUsers(): Promise<User[]>;
   createPaymentTransaction(tx: PaymentTransaction): Promise<PaymentTransaction>;
@@ -518,8 +529,18 @@ export class MySqlDataStore implements BemasDataStore {
         ]
       );
       if (input.menuList) {
+        const ownedIds = new Set(existing.menuList.map(m => m.id));
+        const usedIds = new Set<string>();
+        const safeMenus: MenuItem[] = input.menuList.map((m, idx) => {
+          let nextId = m.id;
+          if (!nextId || !ownedIds.has(nextId) || usedIds.has(nextId)) {
+            nextId = `${id}-m-${Date.now().toString(36)}-${idx}`.slice(0, 64);
+          }
+          usedIds.add(nextId);
+          return { ...m, id: nextId };
+        });
         await conn.query('DELETE FROM culinary_menus WHERE place_id = ?', [id]);
-        await this.insertMenus(conn, id, input.menuList);
+        await this.insertMenus(conn, id, safeMenus);
       }
       await conn.commit();
     } catch (err) {
@@ -881,6 +902,98 @@ export class MySqlDataStore implements BemasDataStore {
     return state;
   }
 
+  async reserveAiQuotaSlot(
+    userId: string,
+    nowMs = Date.now()
+  ): Promise<{ allowed: boolean; dailyAiUsed: number; dailyAiLimit: number }> {
+    const seedState = createInitialProStateForUser(userId, nowMs);
+    await this.pool.query(
+      `INSERT IGNORE INTO user_pro_states (user_id, plan_tier, subscription_status, state_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [seedState.userId, seedState.planTier, seedState.subscriptionStatus, JSON.stringify(seedState), seedState.updatedAt]
+    );
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT state_json FROM user_pro_states WHERE user_id = ? LIMIT 1 FOR UPDATE',
+        [userId]
+      );
+      const current = rows.length > 0 ? parseJsonColumn<UserProState>(rows[0].state_json) : seedState;
+      const reconciled = reconcileProStateOnLoad(current, nowMs);
+      const limits = getTierLimits(reconciled.planTier);
+
+      if (reconciled.usage.dailyAiUsed >= limits.dailyAiLimit) {
+        await conn.query(
+          `UPDATE user_pro_states
+           SET plan_tier = ?, subscription_status = ?, state_json = ?, updated_at = ?
+           WHERE user_id = ?`,
+          [reconciled.planTier, reconciled.subscriptionStatus, JSON.stringify(reconciled), reconciled.updatedAt, userId]
+        );
+        await conn.commit();
+        return {
+          allowed: false,
+          dailyAiUsed: reconciled.usage.dailyAiUsed,
+          dailyAiLimit: limits.dailyAiLimit
+        };
+      }
+
+      reconciled.usage.dailyAiUsed += 1;
+      reconciled.updatedAt = new Date(nowMs).toISOString();
+      await conn.query(
+        `UPDATE user_pro_states
+         SET plan_tier = ?, subscription_status = ?, state_json = ?, updated_at = ?
+         WHERE user_id = ?`,
+        [reconciled.planTier, reconciled.subscriptionStatus, JSON.stringify(reconciled), reconciled.updatedAt, userId]
+      );
+      await conn.commit();
+      return {
+        allowed: true,
+        dailyAiUsed: reconciled.usage.dailyAiUsed,
+        dailyAiLimit: limits.dailyAiLimit
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async releaseAiQuotaSlot(userId: string, nowMs = Date.now()): Promise<void> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT state_json FROM user_pro_states WHERE user_id = ? LIMIT 1 FOR UPDATE',
+        [userId]
+      );
+      if (rows.length === 0) {
+        await conn.rollback();
+        return;
+      }
+      const current = parseJsonColumn<UserProState>(rows[0].state_json);
+      const today = getTodayIsoDate(nowMs);
+      if (current.usage.dailyAiDate === today && current.usage.dailyAiUsed > 0) {
+        current.usage.dailyAiUsed -= 1;
+        current.updatedAt = new Date(nowMs).toISOString();
+        await conn.query(
+          `UPDATE user_pro_states
+           SET plan_tier = ?, subscription_status = ?, state_json = ?, updated_at = ?
+           WHERE user_id = ?`,
+          [current.planTier, current.subscriptionStatus, JSON.stringify(current), current.updatedAt, userId]
+        );
+      }
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
   async listAllProStates(): Promise<UserProState[]> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       'SELECT state_json FROM user_pro_states ORDER BY updated_at DESC'
@@ -974,6 +1087,43 @@ export class MySqlDataStore implements BemasDataStore {
 /**
  * In-memory store deterministik khusus pengujian otomatis Vitest/Supertest tanpa butuh server MySQL eksternal.
  */
+function normalizeMenuListForStore(menuList: MenuItem[]): MenuItem[] {
+  return menuList.map(m => ({
+    id: m.id,
+    name: m.name,
+    price: Number(m.price),
+    ...(m.description ? { description: m.description } : {}),
+    ...(m.isPopular ? { isPopular: Boolean(m.isPopular) } : {})
+  }));
+}
+
+function clonePlaceForStore(place: CulinaryPlace): CulinaryPlace {
+  const { phone, ...rest } = place;
+  return {
+    ...rest,
+    ...(phone ? { phone } : {}),
+    lat: Number(place.lat),
+    lng: Number(place.lng),
+    rating: Number(place.rating),
+    reviewsCount: Number(place.reviewsCount),
+    isVerified: Boolean(place.isVerified),
+    deletedAt: place.deletedAt ?? null,
+    menuList: normalizeMenuListForStore(place.menuList)
+  };
+}
+
+function toPublicUser(user: StoredUser, includeTokenVersion: boolean): User {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    ...(user.avatar ? { avatar: user.avatar } : {}),
+    ...(includeTokenVersion ? { tokenVersion: user.tokenVersion ?? 0 } : {}),
+    createdAt: user.createdAt
+  };
+}
+
 export class InMemoryDataStore implements BemasDataStore {
   private users: StoredUser[] = [];
   private loginAttempts = new Map<string, LoginAttemptRecord>();
@@ -1004,14 +1154,18 @@ export class InMemoryDataStore implements BemasDataStore {
 
   async findUserByEmail(email: string): Promise<StoredUser | null> {
     const found = this.users.find(u => u.email.toLowerCase() === email.toLowerCase());
-    return found ? { ...found, tokenVersion: found.tokenVersion ?? 0 } : null;
+    if (!found) return null;
+    const { avatar, ...rest } = found;
+    return {
+      ...rest,
+      ...(avatar ? { avatar } : {}),
+      tokenVersion: found.tokenVersion ?? 0
+    };
   }
 
   async findUserById(id: string): Promise<User | null> {
     const found = this.users.find(u => u.id === id);
-    if (!found) return null;
-    const { passwordHash: _unused, ...pub } = found;
-    return { ...pub, tokenVersion: pub.tokenVersion ?? 0 };
+    return found ? toPublicUser(found, true) : null;
   }
 
   async countUsers(): Promise<number> {
@@ -1019,22 +1173,24 @@ export class InMemoryDataStore implements BemasDataStore {
   }
 
   async createUser(user: StoredUser): Promise<User> {
+    const cleanEmail = user.email.toLowerCase();
+    if (this.users.some(u => u.email.toLowerCase() === cleanEmail)) {
+      throw Object.assign(new Error('Email sudah digunakan oleh akun lain.'), { code: 'ER_DUP_ENTRY' });
+    }
     const stored: StoredUser = {
       ...user,
-      email: user.email.toLowerCase(),
+      email: cleanEmail,
       tokenVersion: user.tokenVersion ?? 0
     };
     this.users.push(stored);
-    const { passwordHash: _unused, ...pub } = stored;
-    return { ...pub };
+    return toPublicUser(stored, true);
   }
 
   async updateUserProfile(id: string, name: string): Promise<User | null> {
     const found = this.users.find(u => u.id === id);
     if (!found) return null;
     found.name = name;
-    const { passwordHash: _unused, ...pub } = found;
-    return { ...pub, tokenVersion: pub.tokenVersion ?? 0 };
+    return toPublicUser(found, true);
   }
 
   async updateUserPassword(id: string, passwordHash: string): Promise<boolean> {
@@ -1046,7 +1202,8 @@ export class InMemoryDataStore implements BemasDataStore {
   }
 
   async getLoginAttempt(email: string): Promise<LoginAttemptRecord | null> {
-    return this.loginAttempts.get(email.toLowerCase()) ?? null;
+    const found = this.loginAttempts.get(email.toLowerCase());
+    return found ? { ...found } : null;
   }
 
   async upsertLoginAttempt(record: LoginAttemptRecord): Promise<void> {
@@ -1104,35 +1261,55 @@ export class InMemoryDataStore implements BemasDataStore {
     const includeDeleted = Boolean(options?.includeDeleted);
     return this.places
       .filter(p => includeDeleted || !p.deletedAt)
-      .map(p => ({ ...p, menuList: p.menuList.map(m => ({ ...m })) }));
+      .map(clonePlaceForStore);
   }
 
   async getPlaceById(id: string, includeDeleted = false): Promise<CulinaryPlace | null> {
     const found = this.places.find(p => p.id === id && (includeDeleted || !p.deletedAt));
-    return found ? { ...found, menuList: found.menuList.map(m => ({ ...m })) } : null;
+    return found ? clonePlaceForStore(found) : null;
   }
 
   async createPlace(input: CreatePlaceInput): Promise<CulinaryPlace> {
-    const created: CulinaryPlace = {
+    if (this.places.some(p => p.id === input.id)) {
+      throw Object.assign(new Error('Duplicate culinary place id'), { code: 'ER_DUP_ENTRY' });
+    }
+    const created: CulinaryPlace = clonePlaceForStore({
       ...input,
       rating: 4.5,
       reviewsCount: 0,
       deletedAt: null,
-      menuList: input.menuList.map(m => ({ ...m }))
-    };
+      menuList: normalizeMenuListForStore(input.menuList)
+    });
     this.places.unshift(created);
-    return { ...created, menuList: created.menuList.map(m => ({ ...m })) };
+    return clonePlaceForStore(created);
   }
 
   async updatePlace(id: string, input: UpdatePlaceInput): Promise<CulinaryPlace | null> {
     const idx = this.places.findIndex(p => p.id === id && !p.deletedAt);
     if (idx === -1) return null;
-    this.places[idx] = {
-      ...this.places[idx],
+    const existing = this.places[idx];
+
+    let nextMenuList = existing.menuList;
+    if (input.menuList) {
+      const ownedIds = new Set(existing.menuList.map(m => m.id));
+      const usedIds = new Set<string>();
+      nextMenuList = input.menuList.map((m, mIdx) => {
+        let nextId = m.id;
+        if (!nextId || !ownedIds.has(nextId) || usedIds.has(nextId)) {
+          nextId = `${id}-m-${Date.now().toString(36)}-${mIdx}`.slice(0, 64);
+        }
+        usedIds.add(nextId);
+        return { ...m, id: nextId };
+      });
+    }
+
+    const updated = clonePlaceForStore({
+      ...existing,
       ...input,
-      menuList: input.menuList ? input.menuList.map(m => ({ ...m })) : this.places[idx].menuList
-    };
-    return { ...this.places[idx], menuList: this.places[idx].menuList.map(m => ({ ...m })) };
+      menuList: normalizeMenuListForStore(nextMenuList)
+    });
+    this.places[idx] = updated;
+    return clonePlaceForStore(updated);
   }
 
   async softDeletePlace(id: string): Promise<boolean> {
@@ -1146,11 +1323,11 @@ export class InMemoryDataStore implements BemasDataStore {
     const found = this.places.find(p => p.id === id && Boolean(p.deletedAt));
     if (!found) return null;
     found.deletedAt = null;
-    return { ...found, menuList: found.menuList.map(m => ({ ...m })) };
+    return clonePlaceForStore(found);
   }
 
   async listFavoriteRecipes(userId: string): Promise<Recipe[]> {
-    return [...(this.favoriteRecipes.get(userId) ?? [])];
+    return (this.favoriteRecipes.get(userId) ?? []).map(r => structuredClone(r));
   }
 
   async toggleFavoriteRecipe(
@@ -1162,11 +1339,12 @@ export class InMemoryDataStore implements BemasDataStore {
     if (idx >= 0) {
       list.splice(idx, 1);
       this.favoriteRecipes.set(userId, list);
-      return { favorited: false, recipe };
+      return { favorited: false, recipe: structuredClone(recipe) };
     }
-    list.unshift(recipe);
+    const cloned = structuredClone(recipe);
+    list.unshift(cloned);
     this.favoriteRecipes.set(userId, list);
-    return { favorited: true, recipe };
+    return { favorited: true, recipe: structuredClone(cloned) };
   }
 
   async removeFavoriteRecipe(userId: string, recipeId: string): Promise<boolean> {
@@ -1251,7 +1429,12 @@ export class InMemoryDataStore implements BemasDataStore {
         }
         return true;
       })
-      .map(r => ({ ...r }));
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(r => ({
+        ...r,
+        repliedBy: r.repliedBy ?? null,
+        repliedAt: r.repliedAt ?? null
+      }));
   }
 
   async replyReport(
@@ -1281,17 +1464,23 @@ export class InMemoryDataStore implements BemasDataStore {
     if (entry.expiresAt !== null && entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       return null;
     }
-    return entry;
+    return structuredClone(entry);
   }
 
   async setAiCache(entry: AiCacheEntry): Promise<void> {
     const defaultTtlMs = 7 * 24 * 60 * 60 * 1000;
     const expiresAt = entry.expiresAt !== undefined ? entry.expiresAt : Date.now() + defaultTtlMs;
-    this.aiCache.set(entry.cacheKey, { ...entry, expiresAt });
+    this.aiCache.set(entry.cacheKey, {
+      ...entry,
+      recipes: structuredClone(entry.recipes),
+      expiresAt
+    });
   }
 
   async listUsers(): Promise<User[]> {
-    return this.users.map(({ passwordHash: _unused, ...pub }) => ({ ...pub }));
+    return [...this.users]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(u => toPublicUser(u, false));
   }
 
   async getProState(userId: string): Promise<UserProState | null> {
@@ -1305,11 +1494,52 @@ export class InMemoryDataStore implements BemasDataStore {
     return structuredClone(cloned);
   }
 
+  async reserveAiQuotaSlot(
+    userId: string,
+    nowMs = Date.now()
+  ): Promise<{ allowed: boolean; dailyAiUsed: number; dailyAiLimit: number }> {
+    const existing = this.proStates.get(userId);
+    const baseState = existing ? structuredClone(existing) : createInitialProStateForUser(userId, nowMs);
+    const reconciled = reconcileProStateOnLoad(baseState, nowMs);
+    const limits = getTierLimits(reconciled.planTier);
+
+    if (reconciled.usage.dailyAiUsed >= limits.dailyAiLimit) {
+      this.proStates.set(userId, structuredClone(reconciled));
+      return {
+        allowed: false,
+        dailyAiUsed: reconciled.usage.dailyAiUsed,
+        dailyAiLimit: limits.dailyAiLimit
+      };
+    }
+
+    reconciled.usage.dailyAiUsed += 1;
+    reconciled.updatedAt = new Date(nowMs).toISOString();
+    this.proStates.set(userId, structuredClone(reconciled));
+    return {
+      allowed: true,
+      dailyAiUsed: reconciled.usage.dailyAiUsed,
+      dailyAiLimit: limits.dailyAiLimit
+    };
+  }
+
+  async releaseAiQuotaSlot(userId: string, nowMs = Date.now()): Promise<void> {
+    const existing = this.proStates.get(userId);
+    if (!existing) return;
+    const today = getTodayIsoDate(nowMs);
+    if (existing.usage.dailyAiDate === today && existing.usage.dailyAiUsed > 0) {
+      existing.usage.dailyAiUsed -= 1;
+      existing.updatedAt = new Date(nowMs).toISOString();
+    }
+  }
+
   async listAllProStates(): Promise<UserProState[]> {
     return Array.from(this.proStates.values()).map(s => structuredClone(s));
   }
 
   async createPaymentTransaction(tx: PaymentTransaction): Promise<PaymentTransaction> {
+    if (this.paymentTransactions.some(t => t.id === tx.id)) {
+      throw Object.assign(new Error('Duplicate payment transaction id'), { code: 'ER_DUP_ENTRY' });
+    }
     const cloned = { ...tx };
     this.paymentTransactions.unshift(cloned);
     return { ...cloned };
@@ -1335,6 +1565,7 @@ export class InMemoryDataStore implements BemasDataStore {
   async listPaymentTransactions(userId?: string): Promise<PaymentTransaction[]> {
     return this.paymentTransactions
       .filter(t => !userId || t.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map(t => ({ ...t }));
   }
 }

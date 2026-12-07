@@ -63,12 +63,7 @@ export function isGeminiLocalMode(): boolean {
 }
 
 export function setGeminiLocalMode(enabled: boolean): void {
-  if (enabled) {
-    safeSetItem(STORAGE_KEYS.GEMINI_LOCAL_MODE, 'true');
-    safeRemoveItem(STORAGE_KEYS.GEMINI_API_KEY);
-  } else {
-    safeSetItem(STORAGE_KEYS.GEMINI_LOCAL_MODE, 'false');
-  }
+  safeSetItem(STORAGE_KEYS.GEMINI_LOCAL_MODE, enabled ? 'true' : 'false');
   safeRemoveItem(STORAGE_KEYS.RECIPE_CACHE);
   notifyStorageSync('apikey');
 }

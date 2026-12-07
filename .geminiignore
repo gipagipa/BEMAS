@@ -1,0 +1,7 @@
+# Prevent reading secret env files & backups into AI context
+.env
+.env.*
+!.env.example
+backup_codes.csv
+backups/
+*.sql.gz

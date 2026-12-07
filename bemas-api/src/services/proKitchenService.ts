@@ -313,6 +313,25 @@ export function createInitialProState(userId: string, nowMs = Date.now()): UserP
   return initial;
 }
 
+export function createInitialProStateForUser(userId: string, nowMs = Date.now()): UserProState {
+  const baseState = createInitialProState(userId, nowMs);
+  if (userId === 'usr-pro-1' || userId === 'usr-pro-2') {
+    const isSemester = userId === 'usr-pro-2';
+    return {
+      ...baseState,
+      planTier: 'pro',
+      subscriptionStatus: 'active',
+      activePackage: isSemester ? 'semester_59k' : 'monthly_15k',
+      subscriptionEndsAt: nowMs + (isSemester ? 180 : 30) * DAY_MS,
+      preferences: {
+        ...baseState.preferences,
+        onboardingCompleted: true
+      }
+    };
+  }
+  return baseState;
+}
+
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -379,18 +398,38 @@ function pickRecipeSeedForDay(
   let bestSeed = pool[0];
   let bestScore = -99999;
   let bestUrgent: string[] = [];
+  let matchedAny = false;
+  let fallbackSeed = pool[0];
+  let fallbackPenalty = Number.POSITIVE_INFINITY;
+
+  const extractedAllergens = restrictions
+    .filter(
+      r =>
+        !r.includes('vegetarian') &&
+        !r.includes('tanpa babi') &&
+        !r.includes('kurangi pedas') &&
+        !r.includes('tinggi protein')
+    )
+    .map(r =>
+      r
+        .replace(/^(?:alergi|tanpa|bebas|hindari|tidak\s+makan|anti|no)\s+/i, '')
+        .trim()
+    )
+    .filter(k => k.length >= 2);
 
   for (const seed of pool) {
     const allText = `${seed.title} ${seed.mainIngredients.join(' ')} ${seed.additionalIngredients.join(' ')}`.toLowerCase();
     const isVegetarianRestricted = restrictions.some(r => r.includes('vegetarian') || r.includes('tanpa daging'));
-    if (isVegetarianRestricted && /\b(ayam|ikan|daging|sapi|udang|kornet|sosis|tongkol|lele)\b/.test(allText)) {
-      continue;
+    const hasMeat = isVegetarianRestricted && /\b(ayam|ikan|daging|sapi|udang|kornet|sosis|tongkol|lele)\b/.test(allText);
+    const allergenHits = extractedAllergens.filter(allergen =>
+      new RegExp(`(?:^|\\b)${escapeRegExp(allergen)}(?:\\b|$)`, 'i').test(allText)
+    ).length;
+    const penalty = (hasMeat ? 100 : 0) + allergenHits;
+    if (penalty < fallbackPenalty) {
+      fallbackPenalty = penalty;
+      fallbackSeed = seed;
     }
-    if (
-      restrictions.some(
-        r => !r.includes('vegetarian') && !r.includes('tanpa babi') && !r.includes('kurangi pedas') && !r.includes('tinggi protein') && allText.includes(r)
-      )
-    ) {
+    if (hasMeat || allergenHits > 0) {
       continue;
     }
 
@@ -449,14 +488,15 @@ function pickRecipeSeedForDay(
       }
     }
 
-    if (score > bestScore) {
+    if (!matchedAny || score > bestScore) {
+      matchedAny = true;
       bestScore = score;
       bestSeed = seed;
       bestUrgent = urgentMatched;
     }
   }
 
-  return { seed: bestSeed, urgentUsed: bestUrgent };
+  return { seed: matchedAny ? bestSeed : fallbackSeed, urgentUsed: matchedAny ? bestUrgent : [] };
 }
 
 export function generateSevenDayMealPlans(

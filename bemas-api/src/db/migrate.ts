@@ -145,7 +145,7 @@ const DDL_STATEMENTS: string[] = [
     amount_idr INT NOT NULL,
     method VARCHAR(32) NOT NULL,
     status VARCHAR(24) NOT NULL,
-    qris_code VARCHAR(255) NOT NULL,
+    qris_code TEXT NOT NULL,
     created_at VARCHAR(40) NOT NULL,
     paid_at VARCHAR(40) NULL,
     INDEX idx_tx_user (user_id, created_at)
@@ -182,6 +182,15 @@ export async function runMigrations(pool: Pool): Promise<void> {
   await ensureColumnExists(pool, 'users', 'token_version', 'INT NOT NULL DEFAULT 0 AFTER created_at');
   await ensureColumnExists(pool, 'issue_reports', 'email_sent_at', 'VARCHAR(40) NULL AFTER replied_at');
   await ensureColumnExists(pool, 'ai_recipe_cache', 'expires_at', 'BIGINT NULL AFTER model_used');
+  const [qrisColRows] = await pool.query<RowDataPacket[]>(
+    `SELECT DATA_TYPE AS dataType
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'payment_transactions' AND COLUMN_NAME = 'qris_code'
+     LIMIT 1`
+  );
+  if (qrisColRows.length > 0 && String(qrisColRows[0]?.dataType || '').toLowerCase() !== 'text') {
+    await pool.query('ALTER TABLE `payment_transactions` MODIFY COLUMN `qris_code` TEXT NOT NULL');
+  }
 }
 
 export async function seedInitialData(pool: Pool, defaultPassword: string): Promise<void> {

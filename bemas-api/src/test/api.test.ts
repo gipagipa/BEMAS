@@ -7,6 +7,7 @@ import { INITIAL_PLACES } from '../db/initialSeedData';
 import { InMemoryDataStore } from '../db/store';
 import { mapOsmElementToCandidate, OsmFetcher } from '../services/osmOverpass';
 import { createDefaultMailSender, MailSender } from '../services/mailService';
+import { sanitizeText } from '../utils/security';
 import {
   computeWeeklyReport,
   createInitialProState,
@@ -1822,5 +1823,406 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
     expect(geoReverseOk.body.success).toBe(true);
     expect(typeof geoReverseOk.body.address).toBe('string');
     expect(geoReverseOk.body.address.length).toBeGreaterThan(0);
+  });
+
+  it('Env Validation: loadConfig berjalan di NODE_ENV=test tanpa API key aktif & membaca seluruh env secret dari objek env', () => {
+    const testCfg = loadConfig({ NODE_ENV: 'test' });
+    expect(testCfg.nodeEnv).toBe('test');
+    expect(testCfg.geminiApiKey).toBe('');
+    expect(testCfg.resendApiKey).toBe('');
+    expect(testCfg.brevoApiKey).toBe('');
+    expect(testCfg.midtransServerKey).toBe('');
+    expect(testCfg.xenditSecretKey).toBe('');
+    expect(testCfg.databaseUrl).toBeUndefined();
+    expect(testCfg.jwtSecret.length).toBeGreaterThanOrEqual(16);
+
+    const customCfg = loadConfig({
+      NODE_ENV: 'test',
+      GEMINI_API_KEY: 'dummy-gemini-key',
+      RESEND_API_KEY: 'dummy-resend-key',
+      BREVO_API_KEY: 'dummy-brevo-key',
+      DATABASE_URL: 'mysql://user:pass@localhost:3306/bemas_test',
+      JWT_SECRET: 'custom-test-jwt-secret-key-at-least-32-chars',
+      PAYMENT_WEBHOOK_SECRET: 'dummy-webhook-secret',
+      MIDTRANS_SERVER_KEY: 'dummy-midtrans-key',
+      XENDIT_SECRET_KEY: 'dummy-xendit-key',
+      XENDIT_CALLBACK_TOKEN: 'dummy-xendit-callback'
+    });
+    expect(customCfg.geminiApiKey).toBe('dummy-gemini-key');
+    expect(customCfg.resendApiKey).toBe('dummy-resend-key');
+    expect(customCfg.brevoApiKey).toBe('dummy-brevo-key');
+    expect(customCfg.databaseUrl).toBe('mysql://user:pass@localhost:3306/bemas_test');
+    expect(customCfg.jwtSecret).toBe('custom-test-jwt-secret-key-at-least-32-chars');
+    expect(customCfg.paymentWebhookSecret).toBe('dummy-webhook-secret');
+    expect(customCfg.midtransServerKey).toBe('dummy-midtrans-key');
+    expect(customCfg.xenditSecretKey).toBe('dummy-xendit-key');
+    expect(customCfg.xenditCallbackToken).toBe('dummy-xendit-callback');
+  });
+
+  it('Fase 1 Security & Bug Fixes: AI proxy auth+TOCTOU, password refresh token, CORS *, Xendit amount+expiry, meal action transitions, & structured mail log', async () => {
+    // 1. sanitizeText menjaga simbol perbandingan sekaligus menghapus tag HTML, dan tag-only ditolak
+    expect(sanitizeText('<10 menit atau >5 menit')).toBe('<10 menit atau >5 menit');
+    expect(sanitizeText('<b></b>')).toBe('');
+
+    const tagOnlyReport = await request(app).post('/api/v1/reports').send({
+      name: '<b></b>',
+      email: 'budi@itk.ac.id',
+      category: 'Bug / Error Aplikasi',
+      subject: '<i></i>',
+      description: '<script>x</script>'
+    });
+    expect(tagOnlyReport.status).toBe(400);
+
+    // 2. CORS_ORIGIN=* tidak memblokir origin browser
+    const prevCors = [...config.corsOrigins];
+    config.corsOrigins = ['*'];
+    try {
+      const corsRes = await request(app)
+        .get('/api/v1/health')
+        .set('Origin', 'https://bemas-frontend.vercel.app');
+      expect(corsRes.status).toBe(200);
+      expect(corsRes.headers['access-control-allow-origin']).toBe('https://bemas-frontend.vercel.app');
+    } finally {
+      config.corsOrigins = prevCors;
+    }
+
+    // 3. Open Gemini AI proxy ditutup (401 tanpa auth & tanpa personal key), & TOCTOU race ditahan
+    const prevGeminiKey = config.geminiApiKey;
+    config.geminiApiKey = 'AQ.ServerTestKey12345';
+    const aiFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }), {
+        status: 200
+      });
+    });
+    try {
+      const unauthAiRes = await request(app).post('/api/v1/ai/generate').send({
+        model: 'gemini-2.5-flash',
+        contents: [{ parts: [{ text: 'Halo' }] }]
+      });
+      expect(unauthAiRes.status).toBe(401);
+      expect(unauthAiRes.body.code).toBe('AUTH_REQUIRED');
+
+      const loginUser = await request(app).post('/api/v1/auth/login').send({
+        email: 'giva@student.itk.ac.id',
+        password: 'Password123!'
+      });
+      const token = loginUser.body.token as string;
+
+      // 7 permintaan paralel untuk akun Free (limit 5/hari) -> tepat 5 sukses (200) & 2 ditolak (429)
+      const parallelResults = await Promise.all(
+        Array.from({ length: 7 }, (_, i) =>
+          request(app)
+            .post('/api/v1/ai/generate')
+            .set('Authorization', `Bearer ${token}`)
+            .send({ model: 'gemini-2.5-flash', contents: [{ parts: [{ text: `Prompt ${i}` }] }] })
+        )
+      );
+      const okCount = parallelResults.filter(r => r.status === 200).length;
+      const quotaCount = parallelResults.filter(r => r.status === 429).length;
+      expect(okCount).toBe(5);
+      expect(quotaCount).toBe(2);
+    } finally {
+      config.geminiApiKey = prevGeminiKey;
+      aiFetchSpy.mockRestore();
+    }
+
+    // 4. PATCH /auth/password menerbitkan JWT baru, menolak currentPassword > 128 char, & mencabut JWT lama
+    const passLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'giva@student.itk.ac.id',
+      password: 'Password123!'
+    });
+    const oldToken = passLogin.body.token as string;
+
+    const tooLongCurrent = await request(app)
+      .patch('/api/v1/auth/password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .send({ currentPassword: 'A'.repeat(129), newPassword: 'PasswordBaru88!' });
+    expect(tooLongCurrent.status).toBe(401);
+
+    const changedPass = await request(app)
+      .patch('/api/v1/auth/password')
+      .set('Authorization', `Bearer ${oldToken}`)
+      .send({ currentPassword: 'Password123!', newPassword: 'PasswordBaru88!' });
+    expect(changedPass.status).toBe(200);
+    expect(changedPass.body.token).toBeTruthy();
+
+    const oldTokenCheck = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(oldTokenCheck.status).toBe(401);
+
+    const newTokenCheck = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${changedPass.body.token}`);
+    expect(newTokenCheck.status).toBe(200);
+
+    // 5. AI cache poisoning dicegah (user non-admin tidak bisa menimpa entri aktif)
+    const userToken = changedPass.body.token as string;
+    const firstWrite = await request(app)
+      .post('/api/v1/ai/cache')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        cacheKey: 'tahu|kecap',
+        ingredientsKey: 'tahu, kecap',
+        modelUsed: 'gemini-2.5-flash',
+        recipes: [{ id: 'r-orig', title: 'Tahu Kecap Asli', steps: ['Goreng tahu dan beri kecap.'] }]
+      });
+    expect(firstWrite.status).toBe(201);
+
+    const overwriteAttempt = await request(app)
+      .post('/api/v1/ai/cache')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        cacheKey: 'tahu|kecap',
+        ingredientsKey: 'tahu, kecap',
+        modelUsed: 'evil',
+        recipes: [{ id: 'r-evil', title: 'Resep Palsu', steps: ['Spam'] }]
+      });
+    expect(overwriteAttempt.status).toBe(200);
+    const cachedAfter = await request(app).get('/api/v1/ai/cache/tahu%7Ckecap');
+    expect(cachedAfter.body.entry.recipes[0].title).toBe('Tahu Kecap Asli');
+
+    // 6. Payment Sandbox gating di production + Xendit amount validation + late webhook settlement + cancel resets expiry
+    const prevSandbox = config.enablePaymentSandbox;
+    const prevXenditKey = config.xenditSecretKey;
+    const prevXenditCb = config.xenditCallbackToken;
+    config.enablePaymentSandbox = false;
+    config.xenditSecretKey = '';
+    try {
+      const blockedCheckout = await request(app)
+        .post('/api/v1/pro/subscriptions/checkout')
+        .set('Authorization', `Bearer ${userToken}`)
+        .send({ packageId: 'monthly_15k' });
+      expect(blockedCheckout.status).toBe(503);
+      expect(blockedCheckout.body.code).toBe('PAYMENT_GATEWAY_NOT_CONFIGURED');
+    } finally {
+      config.enablePaymentSandbox = prevSandbox;
+      config.xenditSecretKey = prevXenditKey;
+    }
+
+    config.xenditSecretKey = 'xnd_development_test_key';
+    config.xenditCallbackToken = 'xendit-cb-test-token';
+    try {
+      await store.createPaymentTransaction({
+        id: 'tx-xendit-late-ok',
+        userId: newTokenCheck.body.user.id,
+        userName: 'Giva',
+        userEmail: 'giva@student.itk.ac.id',
+        packageId: 'monthly_15k',
+        amountIdr: 15000,
+        method: 'QRIS',
+        status: 'pending',
+        qrisCode: '0'.repeat(320),
+        createdAt: new Date(Date.now() - 16 * 60 * 1000).toISOString(),
+        paidAt: null
+      });
+
+      const wrongXenditAmt = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/xendit')
+        .set('x-callback-token', 'xendit-cb-test-token')
+        .send({
+          data: { reference_id: 'tx-xendit-late-ok', status: 'SUCCEEDED', amount: 100, currency: 'IDR' }
+        });
+      expect(wrongXenditAmt.status).toBe(400);
+
+      const okXenditLate = await request(app)
+        .post('/api/v1/pro/subscriptions/webhook/xendit')
+        .set('x-callback-token', 'xendit-cb-test-token')
+        .send({
+          data: { reference_id: 'tx-xendit-late-ok', status: 'SUCCEEDED', amount: 15000, currency: 'IDR' }
+        });
+      expect(okXenditLate.status).toBe(200);
+      expect(okXenditLate.body.transaction.status).toBe('paid');
+    } finally {
+      config.xenditSecretKey = prevXenditKey;
+      config.xenditCallbackToken = prevXenditCb;
+    }
+
+    const cancelSub = await request(app)
+      .post('/api/v1/pro/subscriptions/cancel')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(cancelSub.status).toBe(200);
+    expect(cancelSub.body.state.subscriptionEndsAt).toBeNull();
+    expect(cancelSub.body.state.activePackage).toBeNull();
+
+    // 7. Meal action transisi (cooked -> skipped -> cooked tidak dobel kurangi stok; dined_out -> skipped -> dined_out tidak dobel log)
+    await request(app).post('/api/v1/pro/trial/start').set('Authorization', `Bearer ${userToken}`);
+    const onboard = await request(app)
+      .post('/api/v1/pro/onboarding')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        weeklyBudgetIdr: 200000,
+        dineOutBudgetIdr: 50000,
+        defaultServings: 1,
+        maxCookMinutes: 25,
+        dietaryRestrictions: ['Alergi Telur'],
+        initialIngredientsText: 'Tempe, Tahu, Kangkung'
+      });
+    expect(onboard.status).toBe(200);
+    expect(
+      onboard.body.state.mealPlans.every(
+        (p: { recipe: { title: string } }) => !p.recipe.title.toLowerCase().includes('telur')
+      )
+    ).toBe(true);
+
+    const planId = onboard.body.state.mealPlans[0].id as string;
+    await request(app)
+      .post(`/api/v1/pro/meal-plans/${planId}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'cooked' });
+    const skippedRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${planId}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'skipped' });
+    const pantryAfterSkip = skippedRes.body.state.pantry;
+    const recookRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${planId}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'cooked' });
+    expect(recookRes.body.state.pantry).toEqual(pantryAfterSkip);
+
+    const plan2Id = recookRes.body.state.mealPlans[1].id as string;
+    await request(app)
+      .post(`/api/v1/pro/meal-plans/${plan2Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'dined_out', dineOutCostIdr: 15000 });
+    await request(app)
+      .post(`/api/v1/pro/meal-plans/${plan2Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'skipped' });
+    const reDineRes = await request(app)
+      .post(`/api/v1/pro/meal-plans/${plan2Id}/action`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ action: 'dined_out', dineOutCostIdr: 12000 });
+    expect(reDineRes.body.state.dineOutLogs).toHaveLength(1);
+    expect(reDineRes.body.state.dineOutLogs[0].estimatedCostIdr).toBe(12000);
+
+    // 8. Structured fallback log saat produksi tanpa env email tidak crash
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const prodMailCfg = loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'prod-secret-key-99887766554433221100-super-aman'
+      });
+      const prodSender = createDefaultMailSender(prodMailCfg);
+      const resMail = await prodSender.sendPasswordResetEmail({
+        to: 'giva@student.itk.ac.id',
+        name: 'Giva',
+        resetUrl: 'https://bemas.vercel.app/#reset-password?token=abc',
+        expiresMinutes: 30
+      });
+      expect(resMail).toEqual({ sent: false, provider: 'log' });
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+      const loggedJson = JSON.parse(String(infoSpy.mock.calls[0]?.[0]));
+      expect(loggedJson.event).toBe('bemas_mail_fallback_log');
+      expect(loggedJson.reason).toBe('no_email_provider_configured');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('Fase 4 Parity InMemoryDataStore: updatePlace dedup menu ID, listUsers/listReports shape & sort, AI cache clone, & ER_DUP_ENTRY', async () => {
+    const parityStore = await InMemoryDataStore.createSeeded('Password123!');
+
+    // 1. updatePlace menulis ulang ID menu duplikat/asing & menghapus phone kosong
+    const createdPlace = await parityStore.createPlace({
+      id: 'place-parity-1',
+      name: 'Warung Parity',
+      category: 'Warung Makan',
+      address: 'Jl. Soekarno Hatta Km 15',
+      lat: -1.15,
+      lng: 116.86,
+      operatingHours: '08:00 - 21:00',
+      phone: '08123456789',
+      featuredMenu: 'Nasi Goreng',
+      priceRange: 'Murah',
+      isVerified: true,
+      menuList: [{ id: 'place-parity-1-m-0', name: 'Nasi Goreng', price: 15000 }]
+    });
+    const updatedPlace = await parityStore.updatePlace(createdPlace.id, {
+      phone: '',
+      menuList: [
+        { id: 'place-parity-1-m-0', name: 'Nasi Goreng', price: 16000 },
+        { id: 'place-parity-1-m-0', name: 'Duplikat ID Menu', price: 12000 },
+        { id: 'foreign-other-place-menu', name: 'Menu Asing', price: 14000 }
+      ]
+    });
+    expect(updatedPlace).not.toBeNull();
+    expect(updatedPlace!.phone).toBeUndefined();
+    const updatedMenuIds = updatedPlace!.menuList.map(m => m.id);
+    expect(new Set(updatedMenuIds).size).toBe(3);
+    expect(updatedMenuIds[1]).toContain('place-parity-1-m-');
+    expect(updatedMenuIds[2]).toContain('place-parity-1-m-');
+
+    // 2. listUsers mengurutkan createdAt DESC dan tidak menyertakan tokenVersion
+    const listedUsers = await parityStore.listUsers();
+    expect(listedUsers.length).toBeGreaterThanOrEqual(2);
+    expect(listedUsers[0].createdAt >= listedUsers[1].createdAt).toBe(true);
+    expect('tokenVersion' in listedUsers[0]).toBe(false);
+
+    // 3. listReports menyertakan repliedBy/repliedAt null dan urutan createdAt DESC
+    await parityStore.createReport({
+      id: 'rep-old',
+      userId: null,
+      name: 'Budi',
+      email: 'budi@example.com',
+      category: 'Saran & Lainnya',
+      subject: 'Laporan Lama',
+      description: 'Deskripsi laporan lama sekali.',
+      createdAt: '2026-09-01T10:00:00.000Z'
+    });
+    await parityStore.createReport({
+      id: 'rep-new',
+      userId: null,
+      name: 'Siti',
+      email: 'siti@example.com',
+      category: 'Saran & Lainnya',
+      subject: 'Laporan Baru',
+      description: 'Deskripsi laporan baru masuk.',
+      createdAt: '2026-10-01T10:00:00.000Z'
+    });
+    const listedReports = await parityStore.listReports();
+    expect(listedReports.map(r => r.id)).toEqual(['rep-new', 'rep-old']);
+    expect(listedReports[0].repliedBy).toBeNull();
+    expect(listedReports[0].repliedAt).toBeNull();
+
+    // 4. getAiCache mengembalikan deep clone & createUser/createPaymentTransaction menolak duplikat
+    await parityStore.setAiCache({
+      cacheKey: 'k-parity',
+      ingredientsKey: 'telur',
+      recipes: [
+        {
+          id: 'r-1',
+          title: 'Telur Dadar',
+          description: 'Cepat',
+          matchedIngredients: ['Telur'],
+          additionalIngredients: [],
+          prepTime: '5 Menit',
+          difficulty: 'Mudah',
+          servings: 1,
+          steps: ['Kocok dan goreng']
+          ,
+          source: 'Curated'
+        }
+      ],
+      modelUsed: 'Curated',
+      createdAt: new Date().toISOString()
+    });
+    const cachedA = await parityStore.getAiCache('k-parity');
+    cachedA!.recipes[0].title = 'DIMUTASI';
+    const cachedB = await parityStore.getAiCache('k-parity');
+    expect(cachedB!.recipes[0].title).toBe('Telur Dadar');
+
+    await expect(
+      parityStore.createUser({
+        id: 'usr-dup',
+        name: 'Dup',
+        email: 'GIVA@student.itk.ac.id',
+        role: 'user',
+        passwordHash: 'hash',
+        createdAt: '2026-10-10'
+      })
+    ).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
   });
 });

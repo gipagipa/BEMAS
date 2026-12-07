@@ -2,14 +2,15 @@ import { ChatMessage } from '../types';
 import { getAuthToken } from './apiClient';
 import {
   getGeminiApiKey,
-  isGeminiLocalMode,
-  isServerGeminiConfigured
+  isGeminiLocalMode
 } from './aiPreferences';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 import {
   CURATED_RECIPES,
   getAvailableGeminiModel,
+  hasRemoteAiCredentials,
+  parseAiBackendError,
   cachedWorkingVersion,
   PREFERRED_GEMINI_MODELS,
   isNonEdibleItem,
@@ -422,26 +423,48 @@ export function getLocalAgentResponse(prompt: string): string {
  * Mengirim pesan ke Chef AI (dengan integrasi Gemini API jika API key tersedia,
  * atau Smart Fallback jika offline/kunci belum diset).
  */
-export async function sendAgentMessage(
+export interface AgentChatReply {
+  text: string;
+  source: 'gemini' | 'local';
+  notice?: string;
+}
+
+export async function sendAgentMessageDetailed(
   userPrompt: string,
   history: ChatMessage[] = []
-): Promise<string> {
+): Promise<AgentChatReply> {
   if (typeof userPrompt !== 'string') {
-    return 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.';
+    return {
+      text: 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.',
+      source: 'local'
+    };
   }
   const trimmed = userPrompt.trim().slice(0, 2000);
   if (!trimmed) {
-    return 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.';
+    return {
+      text: 'Silakan ketik pertanyaan atau bahan makanan yang ingin Anda tanyakan.',
+      source: 'local'
+    };
   }
 
   if (isNonEdibleChatPrompt(trimmed)) {
-    return getLocalAgentResponse(trimmed);
+    return { text: getLocalAgentResponse(trimmed), source: 'local' };
   }
 
   const apiKey = getGeminiApiKey();
-  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  const { canCall: canCallRemoteAi, missingAuthForServerKey } = hasRemoteAiCredentials(apiKey);
+  let fallbackNotice: string | undefined;
 
-  // Jika ada Gemini API Key atau kunci server aktif, gunakan model Gemini Flash untuk respon interaktif dinamis
+  if (!canCallRemoteAi) {
+    if (missingAuthForServerKey) {
+      fallbackNotice =
+        'Masuk akun BEMAS atau atur API Key pribadi untuk respons Live Gemini AI; saat ini memakai mode lokal.';
+    } else if (isGeminiLocalMode()) {
+      fallbackNotice = 'Mode Lokal aktif — dijawab oleh engine deterministik Chef BEMAS.';
+    }
+  }
+
+  // Jika ada Gemini API Key atau sesi login + kunci server aktif, gunakan model Gemini Flash
   if (canCallRemoteAi) {
     const preferredModel = await getAvailableGeminiModel(apiKey);
     const candidateModels = [
@@ -539,19 +562,35 @@ export async function sendAgentMessage(
           const candidateText = extractGeminiResponseText(data);
           if (candidateText) {
             setCachedWorkingModel(targetModel);
-            return candidateText;
+            return { text: candidateText, source: 'gemini' };
           }
+        }
+
+        const { message: errMsg, code: errCode } = await parseAiBackendError(response);
+        if (response.status === 401 || errCode === 'AUTH_REQUIRED') {
+          fallbackNotice = errMsg || 'Masuk akun BEMAS atau atur API Key pribadi untuk respons Live Gemini AI.';
+          break;
+        }
+        if (response.status === 429 && errCode === 'AI_QUOTA_EXCEEDED') {
+          fallbackNotice = errMsg || 'Kuota AI harian tercapai; beralih ke jawaban engine lokal BEMAS.';
+          break;
+        }
+        if (response.status === 503 && errCode === 'NO_API_KEY') {
+          fallbackNotice = errMsg;
+          break;
         }
 
         if (response.status === 503 || response.status === 404 || response.status === 429) {
           continue;
         }
+        fallbackNotice = 'Live Gemini AI sedang sibuk — beralih ke engine lokal deterministik.';
         break;
       } catch (err) {
         if (
           err instanceof TypeError ||
           (err instanceof Error && err.name === 'AbortError')
         ) {
+          fallbackNotice = 'Koneksi ke Live Gemini AI habis waktu — beralih ke engine lokal deterministik.';
           break;
         }
       }
@@ -559,5 +598,17 @@ export async function sendAgentMessage(
   }
 
   // Gunakan Smart Knowledge Engine lokal yang handal
-  return getLocalAgentResponse(trimmed);
+  return {
+    text: getLocalAgentResponse(trimmed),
+    source: 'local',
+    ...(fallbackNotice ? { notice: fallbackNotice } : {})
+  };
+}
+
+export async function sendAgentMessage(
+  userPrompt: string,
+  history: ChatMessage[] = []
+): Promise<string> {
+  const reply = await sendAgentMessageDetailed(userPrompt, history);
+  return reply.text;
 }

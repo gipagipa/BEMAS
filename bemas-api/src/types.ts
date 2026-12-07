@@ -179,6 +179,7 @@ export interface DailyMealPlan {
   estimatedCookCostIdr: number;
   urgentIngredientsUsed: string[];
   status: MealPlanStatus;
+  pantryConsumed?: boolean;
   dineOutPlaceId?: string;
   dineOutPlaceName?: string;
   dineOutCostIdr?: number;
@@ -196,6 +197,7 @@ export interface ShoppingListItem {
 
 export interface DineOutLog {
   id: string;
+  mealPlanId?: string;
   placeId: string;
   placeName: string;
   menuName: string;

@@ -61,10 +61,31 @@ const GENERIC_PLACEHOLDER_NAMES = new Set([
 ]);
 
 const OSM_CACHE_TTL_MS = 2 * 60 * 1000;
+const MAX_OSM_CACHE_ENTRIES = 100;
 const rawElementsCache = new Map<
   string,
   { elements: OsmElement[]; source: string; expiresAt: number }
 >();
+
+function setOsmCacheEntry(cacheKey: string, elements: OsmElement[], source: string): void {
+  const now = Date.now();
+  for (const [k, v] of rawElementsCache.entries()) {
+    if (v.expiresAt <= now) {
+      rawElementsCache.delete(k);
+    }
+  }
+  if (rawElementsCache.size >= MAX_OSM_CACHE_ENTRIES) {
+    const oldestKey = rawElementsCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      rawElementsCache.delete(oldestKey);
+    }
+  }
+  rawElementsCache.set(cacheKey, {
+    elements,
+    source,
+    expiresAt: now + OSM_CACHE_TTL_MS
+  });
+}
 
 const CATEGORY_DEFAULTS: Record<
   CulinaryCategory,
@@ -410,11 +431,7 @@ out center 40;
       attempt.controller.abort();
     }
 
-    rawElementsCache.set(cacheKey, {
-      elements,
-      source,
-      expiresAt: Date.now() + OSM_CACHE_TTL_MS
-    });
+    setOsmCacheEntry(cacheKey, elements, source);
 
     return {
       candidates: buildCandidatesFromElements(elements, lat, lng, existingPlaces),
@@ -428,11 +445,7 @@ out center 40;
 
     try {
       const { elements, source } = await fetchNominatimFallback(south, west, north, east);
-      rawElementsCache.set(cacheKey, {
-        elements,
-        source,
-        expiresAt: Date.now() + OSM_CACHE_TTL_MS
-      });
+      setOsmCacheEntry(cacheKey, elements, source);
       return {
         candidates: buildCandidatesFromElements(elements, lat, lng, existingPlaces),
         source

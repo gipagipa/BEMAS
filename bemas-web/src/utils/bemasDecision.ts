@@ -27,16 +27,22 @@ export interface BuyVsCookEvaluation {
 }
 
 // Kamus estimasi harga bahan dapur lokal (dalam Rupiah untuk takaran standar 2 porsi)
+// Urutan menempatkan bumbu/telur sebelum daging/ikan agar "Telur Ayam", "Kaldu Ayam", "Saus Ikan", dll. tidak salah harga.
 const INGREDIENT_PRICE_TABLE: Array<{ keywords: string[]; basePrice: number }> = [
-  { keywords: ['daging sapi', 'iga', 'kepiting', 'udang', 'salmon'], basePrice: 22000 },
-  { keywords: ['ayam', 'ikan', 'cumi', 'bakso', 'sosis', 'kornet'], basePrice: 14000 },
+  { keywords: ['kecap', 'saus', 'minyak', 'mentega', 'margarin', 'santan', 'kaldu', 'terasi', 'garam', 'gula', 'merica', 'lada', 'tepung'], basePrice: 2000 },
   { keywords: ['telur', 'telor'], basePrice: 6000 },
+  { keywords: ['bawang', 'cabai', 'cabe', 'jahe', 'kunyit', 'lengkuas', 'serai', 'daun'], basePrice: 3000 },
   { keywords: ['tahu', 'tempe'], basePrice: 5000 },
   { keywords: ['bayam', 'kangkung', 'sawi', 'buncis', 'wortel', 'brokoli', 'kubis', 'kol', 'tomat'], basePrice: 4000 },
-  { keywords: ['nasi', 'beras', 'mie', 'bihun', 'kwetiau', 'kentang'], basePrice: 5000 },
-  { keywords: ['bawang', 'cabai', 'cabe', 'jahe', 'kunyit', 'lengkuas', 'serai', 'daun'], basePrice: 3000 },
-  { keywords: ['kecap', 'saus', 'minyak', 'mentega', 'margarin', 'santan', 'kaldu', 'garam', 'gula', 'merica', 'lada'], basePrice: 2000 }
+  { keywords: ['nasi', 'beras', 'mie', 'bihun', 'kwetiau', 'kentang', 'roti'], basePrice: 5000 },
+  { keywords: ['daging sapi', 'iga', 'kepiting', 'udang', 'salmon'], basePrice: 22000 },
+  { keywords: ['ayam', 'ikan', 'cumi', 'bakso', 'sosis', 'kornet'], basePrice: 14000 }
 ];
+
+function hasWordMatch(text: string, keyword: string): boolean {
+  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(text);
+}
 
 /**
  * Mengestimasi biaya membeli 1 item bahan yang belum dimiliki user sesuai rasio porsi.
@@ -44,7 +50,7 @@ const INGREDIENT_PRICE_TABLE: Array<{ keywords: string[]; basePrice: number }> =
 export function estimateIngredientPriceIdr(ingredientName: string, portionRatio: number): number {
   const lower = ingredientName.toLowerCase();
   const matched = INGREDIENT_PRICE_TABLE.find(row =>
-    row.keywords.some(kw => lower.includes(kw))
+    row.keywords.some(kw => hasWordMatch(lower, kw))
   );
   const basePrice = matched ? matched.basePrice : 4000;
   // Bumbu dasar tidak naik linear drastis, bahan utama ikut rasio porsi
@@ -187,7 +193,7 @@ export function evaluateBuyVsCook(params: {
   // 4. Aturan Keputusan BEMAS (MASAK vs BELI)
   const cookIsCheaper = estimatedCookCostIdr <= estimatedBuyCostIdr;
   const verdict: 'MASAK' | 'BELI' = cookIsCheaper || isUrgentFoodWaste ? 'MASAK' : 'BELI';
-  const savingsIdr = Math.abs(estimatedBuyCostIdr - estimatedCookCostIdr);
+  const savingsIdr = cookIsCheaper ? estimatedBuyCostIdr - estimatedCookCostIdr : 0;
 
   const reasons: string[] = [];
   if (verdict === 'MASAK') {

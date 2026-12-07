@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { config } from '../config/env';
 import { closeDbPool, createDbPool } from './pool';
 import { runMigrations, seedInitialData } from './migrate';

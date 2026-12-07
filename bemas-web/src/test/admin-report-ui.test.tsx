@@ -494,7 +494,7 @@ describe('FR-07 s.d. FR-10 UI Integration & Regression Tests', () => {
         'Content-Type': 'application/json',
         'x-webhook-secret': 'bemas-dev-webhook-secret'
       },
-      body: JSON.stringify({ transactionId: txId, status: 'paid' })
+      body: JSON.stringify({ transactionId: txId, status: 'paid', amountIdr: 15000 })
     });
 
     expect((await screen.findAllByText(/BEMAS Pro Aktif/i, {}, { timeout: 6000 })).length).toBeGreaterThanOrEqual(1);

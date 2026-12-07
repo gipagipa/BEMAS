@@ -7,11 +7,6 @@ import { config, normalizeCorsOrigin } from './config/env';
 import { BemasDataStore } from './db/store';
 import { fetchOsmNearbyPlaces, OsmFetcher } from './services/osmOverpass';
 import { createDefaultMailSender, MailSender } from './services/mailService';
-import {
-  createInitialProState,
-  getTierLimits,
-  reconcileProStateOnLoad
-} from './services/proKitchenService';
 import { createProRouter } from './routes/proRouter';
 import {
   AuthenticatedRequest,
@@ -235,7 +230,7 @@ function strictFiniteNumber(errorMessage: string) {
 }
 
 const menuItemSchema = z.object({
-  id: z.string().optional(),
+  id: z.string().max(64, 'ID menu maksimal 64 karakter.').optional(),
   name: z.string().trim().min(1, 'Nama menu wajib diisi').max(160),
   price: strictFiniteNumber('Harga menu harus berupa angka yang valid.')
     .refine(val => Number.isInteger(val) && val >= 0 && val <= 50_000_000, {
@@ -318,14 +313,32 @@ const replyReportSchema = z.object({
   adminReply: z.string().trim().min(3, 'Balasan admin minimal 3 karakter').max(4000)
 });
 
-function normalizeMenuItems(items: z.infer<typeof menuItemSchema>[], prefix: string): MenuItem[] {
-  return items.map((item, idx) => ({
-    id: item.id && item.id.trim() ? sanitizeText(item.id) : `${prefix}-m-${Date.now()}-${idx}`,
-    name: sanitizeText(item.name),
-    price: Math.max(0, Math.round(item.price)),
-    ...(item.description ? { description: sanitizeText(item.description) } : {}),
-    ...(item.isPopular ? { isPopular: true } : {})
-  }));
+function normalizeMenuItems(
+  items: z.infer<typeof menuItemSchema>[],
+  prefix: string,
+  forceUniqueIds = false
+): MenuItem[] {
+  const seenIds = new Set<string>();
+  return items
+    .map((item, idx) => {
+      const cleanName = sanitizeText(item.name);
+      if (!cleanName) return null;
+      const rawId = !forceUniqueIds && item.id ? sanitizeText(item.id).trim().slice(0, 64) : '';
+      let resolvedId = rawId && !seenIds.has(rawId) ? rawId : `${prefix}-m-${Date.now().toString(36)}-${idx}`.slice(0, 64);
+      while (seenIds.has(resolvedId)) {
+        resolvedId = `${prefix}-m-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`.slice(0, 64);
+      }
+      seenIds.add(resolvedId);
+      const cleanDesc = item.description ? sanitizeText(item.description) : '';
+      return {
+        id: resolvedId,
+        name: cleanName,
+        price: Math.max(0, Math.round(item.price)),
+        ...(cleanDesc ? { description: cleanDesc } : {}),
+        ...(item.isPopular ? { isPopular: true } : {})
+      };
+    })
+    .filter((m): m is MenuItem => m !== null);
 }
 
 const ALLOWED_RECIPE_TAGS = new Set<RecipeCategoryTag>([
@@ -494,7 +507,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           return;
         }
         const normalizedOrigin = normalizeCorsOrigin(origin);
-        if (config.corsOrigins.includes(normalizedOrigin)) {
+        if (config.corsOrigins.includes('*') || config.corsOrigins.includes(normalizedOrigin)) {
           callback(null, true);
           return;
         }
@@ -537,6 +550,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
     });
     app.use('/api/v1/auth/login', authLimiter);
     app.use('/api/v1/auth/register', authLimiter);
+    app.use('/api/v1/auth/password', authLimiter);
     app.use('/api/v1/auth/forgot-password', authLimiter);
     app.use('/api/v1/auth/reset-password', authLimiter);
 
@@ -784,10 +798,10 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
         const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
-        if (!currentPassword) {
-          res.status(400).json({
+        if (!currentPassword || currentPassword.length > 128) {
+          res.status(currentPassword ? 401 : 400).json({
             success: false,
-            error: 'Kata sandi saat ini wajib diisi.'
+            error: currentPassword ? 'Kata sandi saat ini tidak sesuai.' : 'Kata sandi saat ini wajib diisi.'
           });
           return;
         }
@@ -816,7 +830,12 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
 
         const nextHash = await hashPassword(newPassword);
         await store.updateUserPassword(storedUser.id, nextHash);
-        res.json({ success: true, message: 'Kata sandi berhasil diperbarui.' });
+        const updatedUser = await store.findUserById(storedUser.id);
+        res.json({
+          success: true,
+          message: 'Kata sandi berhasil diperbarui.',
+          ...(updatedUser ? { user: updatedUser, token: signAuthToken(updatedUser) } : {})
+        });
       } catch (err) {
         next(err);
       }
@@ -1001,10 +1020,21 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           return;
         }
         const id = `place-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const cleanName = sanitizeText(data.name);
+        const cleanAddress = sanitizeText(data.address);
+        const cleanHours = sanitizeText(data.operatingHours);
         const featuredMenu = sanitizeText(data.featuredMenu);
+        if (cleanName.length < 2 || cleanAddress.length < 4 || cleanHours.length < 3 || featuredMenu.length < 2) {
+          res.status(400).json({
+            success: false,
+            error: 'Data teks tempat kuliner tidak valid atau mengandung karakter terlarang.'
+          });
+          return;
+        }
+        const normalizedMenus = normalizeMenuItems(data.menuList, id, true);
         const menuList =
-          data.menuList.length > 0
-            ? normalizeMenuItems(data.menuList, id)
+          normalizedMenus.length > 0
+            ? normalizedMenus
             : [
                 {
                   id: `${id}-m-${Date.now()}-0`,
@@ -1016,12 +1046,12 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
               ];
         const created = await store.createPlace({
           id,
-          name: sanitizeText(data.name),
+          name: cleanName,
           category: data.category,
-          address: sanitizeText(data.address),
+          address: cleanAddress,
           lat: data.lat,
           lng: data.lng,
-          operatingHours: sanitizeText(data.operatingHours),
+          operatingHours: cleanHours,
           phone: data.phone ? sanitizeText(data.phone) : undefined,
           featuredMenu,
           priceRange: data.priceRange,
@@ -1066,15 +1096,32 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           return;
         }
 
+        const cleanName = data.name !== undefined ? sanitizeText(data.name) : undefined;
+        const cleanAddress = data.address !== undefined ? sanitizeText(data.address) : undefined;
+        const cleanHours = data.operatingHours !== undefined ? sanitizeText(data.operatingHours) : undefined;
+        const cleanFeaturedMenu = data.featuredMenu !== undefined ? sanitizeText(data.featuredMenu) : undefined;
+        if (
+          (cleanName !== undefined && cleanName.length < 2) ||
+          (cleanAddress !== undefined && cleanAddress.length < 4) ||
+          (cleanHours !== undefined && cleanHours.length < 3) ||
+          (cleanFeaturedMenu !== undefined && cleanFeaturedMenu.length < 2)
+        ) {
+          res.status(400).json({
+            success: false,
+            error: 'Pembaruan data teks tempat kuliner terlalu pendek setelah sanitasi.'
+          });
+          return;
+        }
+
         const updated = await store.updatePlace(req.params.id, {
-          ...(data.name !== undefined ? { name: sanitizeText(data.name) } : {}),
+          ...(cleanName !== undefined ? { name: cleanName } : {}),
           ...(data.category !== undefined ? { category: data.category } : {}),
-          ...(data.address !== undefined ? { address: sanitizeText(data.address) } : {}),
+          ...(cleanAddress !== undefined ? { address: cleanAddress } : {}),
           ...(data.lat !== undefined ? { lat: data.lat } : {}),
           ...(data.lng !== undefined ? { lng: data.lng } : {}),
-          ...(data.operatingHours !== undefined ? { operatingHours: sanitizeText(data.operatingHours) } : {}),
+          ...(cleanHours !== undefined ? { operatingHours: cleanHours } : {}),
           ...(data.phone !== undefined ? { phone: sanitizeText(data.phone) } : {}),
-          ...(data.featuredMenu !== undefined ? { featuredMenu: sanitizeText(data.featuredMenu) } : {}),
+          ...(cleanFeaturedMenu !== undefined ? { featuredMenu: cleanFeaturedMenu } : {}),
           ...(data.priceRange !== undefined ? { priceRange: data.priceRange } : {}),
           ...(data.imageUrl !== undefined ? { imageUrl: sanitizeImageUrl(data.imageUrl) } : {}),
           ...(data.isVerified !== undefined ? { isVerified: Boolean(data.isVerified) } : {}),
@@ -1430,6 +1477,16 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           res.status(400).json({ success: false, error: 'Format email pelapor tidak valid.' });
           return;
         }
+        const cleanName = sanitizeText(parsed.data.name);
+        const cleanSubject = sanitizeText(parsed.data.subject);
+        const cleanDescription = sanitizeText(parsed.data.description);
+        if (cleanName.length < 2 || cleanSubject.length < 3 || cleanDescription.length < 8) {
+          res.status(400).json({
+            success: false,
+            error: 'Nama, subjek, atau deskripsi kendala tidak valid setelah sanitasi.'
+          });
+          return;
+        }
         const category = VALID_REPORT_CATEGORIES.includes(parsed.data.category as IssueReportCategory)
           ? (parsed.data.category as IssueReportCategory)
           : 'Saran & Lainnya';
@@ -1437,11 +1494,11 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
         const report = await store.createReport({
           id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           userId: req.authUser?.id ?? null,
-          name: sanitizeText(parsed.data.name),
+          name: cleanName,
           email: cleanEmail,
           category,
-          subject: sanitizeText(parsed.data.subject),
-          description: sanitizeText(parsed.data.description),
+          subject: cleanSubject,
+          description: cleanDescription,
           createdAt: new Date().toISOString()
         });
 
@@ -1500,9 +1557,14 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           });
           return;
         }
+        const cleanReply = sanitizeText(parsed.data.adminReply);
+        if (cleanReply.length < 3) {
+          res.status(400).json({ success: false, error: 'Balasan admin minimal 3 karakter.' });
+          return;
+        }
         const updated = await store.replyReport(req.params.id, {
           status: parsed.data.status,
-          adminReply: sanitizeText(parsed.data.adminReply),
+          adminReply: cleanReply,
           repliedBy: req.authUser!.id,
           repliedAt: new Date().toISOString()
         });
@@ -1539,7 +1601,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
   );
 
   // --- FR-03: Proxy Google Gemini AI Server-Side & Shared Cache ---
-  const resolveGeminiHeaderKey = (req: Request): string => {
+  const extractClientGeminiKey = (req: Request): string => {
     const customHeader = req.headers['x-gemini-api-key'];
     const googHeader = req.headers['x-goog-api-key'];
     const raw =
@@ -1548,7 +1610,11 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
         : typeof googHeader === 'string'
         ? googHeader
         : '';
-    return raw.trim() || config.geminiApiKey;
+    return raw.trim();
+  };
+
+  const resolveGeminiHeaderKey = (req: Request): string => {
+    return extractClientGeminiKey(req) || config.geminiApiKey;
   };
 
   app.get('/api/v1/ai/status', (_req: Request, res: Response) => {
@@ -1609,13 +1675,23 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
 
   app.post('/api/v1/ai/generate', optionalAuthJWT, aiJsonParser, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
-      const activeKey = resolveGeminiHeaderKey(req);
+      const clientKey = extractClientGeminiKey(req);
+      const activeKey = clientKey || config.geminiApiKey;
 
       if (!activeKey) {
         res.status(503).json({
           success: false,
           code: 'NO_API_KEY',
           error: 'Kunci Gemini AI server belum dikonfigurasi. Gunakan mode lokal.'
+        });
+        return;
+      }
+
+      if (!clientKey && !req.authUser) {
+        res.status(401).json({
+          success: false,
+          code: 'AUTH_REQUIRED',
+          error: 'Silakan masuk terlebih dahulu untuk menggunakan layanan AI server, atau masukkan Gemini API Key Anda sendiri.'
         });
         return;
       }
@@ -1645,21 +1721,15 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
         };
       }
 
-      if (!payload) {
+      if (!payload || !Array.isArray(payload.contents) || payload.contents.length === 0) {
         res.status(400).json({ success: false, error: 'Payload permintaan AI tidak valid.' });
         return;
       }
 
-      let reconciledProState: ReturnType<typeof reconcileProStateOnLoad> | null = null;
+      let quotaReserved = false;
       if (req.authUser) {
-        const nowMs = Date.now();
-        const existingState = await store.getProState(req.authUser.id);
-        reconciledProState = reconcileProStateOnLoad(
-          existingState ?? createInitialProState(req.authUser.id, nowMs),
-          nowMs
-        );
-        const limits = getTierLimits(reconciledProState.planTier);
-        if (reconciledProState.usage.dailyAiUsed >= limits.dailyAiLimit) {
+        const reservation = await store.reserveAiQuotaSlot(req.authUser.id);
+        if (!reservation.allowed) {
           res.status(429).json({
             success: false,
             code: 'AI_QUOTA_EXCEEDED',
@@ -1667,6 +1737,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           });
           return;
         }
+        quotaReserved = true;
       }
 
       const controller = new AbortController();
@@ -1688,6 +1759,9 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
         );
         const bodyText = await upstream.text();
         if (!upstream.ok) {
+          if (quotaReserved && req.authUser) {
+            await store.releaseAiQuotaSlot(req.authUser.id);
+          }
           let safeMessage = 'Layanan AI Gemini sedang sibuk atau menolak permintaan. Silakan coba lagi.';
           try {
             const parsedErr = JSON.parse(bodyText) as { error?: { message?: unknown } };
@@ -1708,12 +1782,19 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           return;
         }
 
-        if (reconciledProState) {
-          reconciledProState.usage.dailyAiUsed += 1;
-          reconciledProState.updatedAt = new Date().toISOString();
-          await store.saveProState(reconciledProState);
-        }
         res.status(upstream.status).type('application/json').send(bodyText);
+      } catch (fetchErr) {
+        if (quotaReserved && req.authUser) {
+          await store.releaseAiQuotaSlot(req.authUser.id);
+        }
+        if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
+          res.status(504).json({
+            success: false,
+            error: 'Permintaan ke layanan AI Gemini melebihi batas waktu. Silakan coba lagi.'
+          });
+          return;
+        }
+        throw fetchErr;
       } finally {
         clearTimeout(timer);
       }
@@ -1738,9 +1819,9 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
   app.post('/api/v1/ai/cache', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const { cacheKey, ingredientsKey, recipes, modelUsed, expiresAt } = req.body ?? {};
+      const cleanCacheKey = typeof cacheKey === 'string' ? sanitizeText(cacheKey).slice(0, 160) : '';
       if (
-        typeof cacheKey !== 'string' ||
-        !cacheKey.trim() ||
+        cleanCacheKey.length < 2 ||
         !Array.isArray(recipes) ||
         recipes.length === 0 ||
         recipes.length > 12
@@ -1752,11 +1833,17 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
       const sanitizedRecipes: Recipe[] = [];
       for (const item of recipes) {
         const sanitized = sanitizeRecipeObject(item);
-        if (!sanitized) {
-          res.status(400).json({ success: false, error: 'Setiap resep cache wajib memiliki id dan title yang valid.' });
+        if (!sanitized || sanitized.steps.length === 0) {
+          res.status(400).json({ success: false, error: 'Setiap resep cache wajib memiliki id, title, dan langkah memasak yang valid.' });
           return;
         }
         sanitizedRecipes.push(sanitized);
+      }
+
+      const existing = await store.getAiCache(cleanCacheKey);
+      if (existing && req.authUser?.role !== 'admin') {
+        res.status(200).json({ success: true, cached: true });
+        return;
       }
 
       const maxTtlMs = 7 * 24 * 60 * 60 * 1000;
@@ -1766,7 +1853,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           : undefined;
 
       await store.setAiCache({
-        cacheKey: sanitizeText(cacheKey).slice(0, 160),
+        cacheKey: cleanCacheKey,
         ingredientsKey: sanitizeText(String(ingredientsKey || '')).slice(0, 512),
         recipes: sanitizedRecipes,
         modelUsed: sanitizeText(String(modelUsed || 'BEMAS AI')).slice(0, 80),
@@ -1780,7 +1867,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
   });
 
   // Mount BEMAS Pro Routes (/api/v1/pro/* & /api/v1/admin/pro/*)
-  app.use('/api/v1', createProRouter(store, mailSender, authenticateJWT));
+  app.use('/api/v1', createProRouter(store, mailSender, authenticateJWT, enableRateLimit));
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ success: false, error: 'Endpoint API tidak ditemukan.' });

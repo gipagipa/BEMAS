@@ -13,7 +13,7 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { CulinaryPlace, IssueReport, Recipe, User } from '../types';
-import { apiRequest } from '../services/apiClient';
+import { apiRequest, refreshAuthSession } from '../services/apiClient';
 import { safeGetItem, safeSetItem, notifyStorageSync } from '../services/storage';
 import { SubscriptionSection } from '../components/SubscriptionSection';
 
@@ -146,10 +146,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
     setPasswordSaving(true);
     try {
-      const res = await apiRequest<{ success: boolean; message?: string }>('/api/v1/auth/password', {
-        method: 'PATCH',
-        body: JSON.stringify({ currentPassword, newPassword })
-      });
+      const res = await apiRequest<{ success: boolean; message?: string; token?: string; user?: User }>(
+        '/api/v1/auth/password',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ currentPassword, newPassword })
+        }
+      );
       if (!res.ok) {
         setPasswordMessage({
           tone: 'err',
@@ -157,12 +160,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         });
         return;
       }
+      if (res.data?.token) {
+        refreshAuthSession(res.data.user ?? currentUser, res.data.token);
+      }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
       setPasswordMessage({
         tone: 'ok',
-        text: 'Kata sandi berhasil diperbarui. Gunakan sandi baru saat login berikutnya.'
+        text: 'Kata sandi berhasil diperbarui dan sesi Anda tetap aktif.'
       });
     } finally {
       setPasswordSaving(false);

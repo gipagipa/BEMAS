@@ -6,6 +6,7 @@ export interface User {
   email: string;
   role: UserRole;
   avatar?: string;
+  tokenVersion?: number;
   createdAt: string;
 }
 
@@ -171,7 +172,8 @@ export interface IssueReport {
   description: string;
   status: IssueReportStatus;
   adminReply?: string;
-  repliedAt?: string;
+  repliedBy?: string | null;
+  repliedAt?: string | null;
   emailSentAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -201,6 +203,7 @@ export interface DailyMealPlan {
   estimatedCookCostIdr: number;
   urgentIngredientsUsed: string[];
   status: MealPlanStatus;
+  pantryConsumed?: boolean;
   dineOutPlaceId?: string;
   dineOutPlaceName?: string;
   dineOutCostIdr?: number;
@@ -218,6 +221,7 @@ export interface ShoppingListItem {
 
 export interface DineOutLog {
   id: string;
+  mealPlanId?: string;
   placeId: string;
   placeName: string;
   menuName: string;

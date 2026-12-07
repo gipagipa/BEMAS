@@ -167,6 +167,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isDispatchingSyncRef = useRef(false);
+
+  const dispatchPlacesSync = () => {
+    isDispatchingSyncRef.current = true;
+    try {
+      notifyStorageSync('places');
+    } finally {
+      isDispatchingSyncRef.current = false;
+    }
+  };
 
   // Create / Edit Modal state (FR-08 & FR-09)
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
@@ -279,7 +289,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   useEffect(() => {
     if (!currentUser || currentUser.role !== 'admin') return;
     refreshData();
-    const handleSync = () => refreshData();
+    const handleSync = (event: Event) => {
+      if (isDispatchingSyncRef.current) return;
+      const scope = (event as CustomEvent<{ scope?: string }>).detail?.scope;
+      if (scope && scope !== 'places' && scope !== 'reports' && scope !== 'pro' && scope !== 'all') {
+        return;
+      }
+      refreshData();
+    };
     window.addEventListener(STORAGE_SYNC_EVENT, handleSync);
     return () => {
       window.removeEventListener(STORAGE_SYNC_EVENT, handleSync);
@@ -631,7 +648,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         lng: first.lng.toFixed(5),
         address: prev.address.trim() ? prev.address : first.displayName
       }));
-      if (formState.address.trim()) {
+      if (formAddressRef.current.trim()) {
         setSuggestedMapAddress(first.displayName);
       }
       applyMapFocus(first.lat, first.lng, 16);
@@ -782,7 +799,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     try {
       if (editingPlaceId) {
         const res = await apiRequest<{ success: boolean; place?: CulinaryPlace }>(
-          `/api/v1/admin/places/${editingPlaceId}`,
+          `/api/v1/admin/places/${encodeURIComponent(editingPlaceId)}`,
           {
             method: 'PATCH',
             body: JSON.stringify(payload)
@@ -794,7 +811,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
         setIsFormModalOpen(false);
         await refreshData();
-        notifyStorageSync('places');
+        dispatchPlacesSync();
         showToast('Data tempat kuliner berhasil diperbarui!');
       } else {
         const res = await apiRequest<{ success: boolean; place?: CulinaryPlace }>(
@@ -810,7 +827,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
         setIsFormModalOpen(false);
         await refreshData();
-        notifyStorageSync('places');
+        dispatchPlacesSync();
         showToast('Tempat kuliner baru berhasil ditambahkan!');
       }
     } finally {
@@ -824,7 +841,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setIsSubmitting(true);
     try {
       setDeleteTarget(null);
-      const res = await apiRequest<{ success: boolean }>(`/api/v1/admin/places/${targetId}`, {
+      const res = await apiRequest<{ success: boolean }>(`/api/v1/admin/places/${encodeURIComponent(targetId)}`, {
         method: 'DELETE'
       });
       if (!res.ok) {
@@ -832,7 +849,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         return;
       }
       await refreshData();
-      notifyStorageSync('places');
+      dispatchPlacesSync();
       showToast('Data Berhasil Dihapus (Soft Delete)');
     } finally {
       setIsSubmitting(false);
@@ -844,12 +861,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setIsSubmitting(true);
     try {
       const res = await apiRequest<{ success: boolean }>(
-        `/api/v1/admin/places/${place.id}/restore`,
+        `/api/v1/admin/places/${encodeURIComponent(place.id)}/restore`,
         { method: 'POST' }
       );
       if (res.ok) {
         await refreshData();
-        notifyStorageSync('places');
+        dispatchPlacesSync();
         showToast(`"${place.name}" berhasil dipulihkan ke peta kuliner!`);
       }
     } finally {
@@ -875,7 +892,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         success: boolean;
         report?: IssueReport;
         emailSent?: boolean;
-      }>(`/api/v1/admin/reports/${reportId}/reply`, {
+      }>(`/api/v1/admin/reports/${encodeURIComponent(reportId)}/reply`, {
         method: 'PATCH',
         body: JSON.stringify({
           status: replyStatus,
@@ -998,7 +1015,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         )
       );
       await refreshData();
-      notifyStorageSync('places');
+      dispatchPlacesSync();
       showToast(`"${candidate.name}" berhasil diimpor ke peta kuliner!`);
     } finally {
       setImportingOsmId(null);

@@ -28,21 +28,28 @@ services:
     depends_on:
       bemas-mysql:
         condition: service_healthy
+    env_file:
+      - path: ./.env
+        required: false
     environment:
       NODE_ENV: production
       PORT: 4000
+      TRUST_PROXY: ${TRUST_PROXY:-1}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173}
       APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:3000}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in root .env}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      DATABASE_URL: ${DATABASE_URL:-}
       DB_HOST: bemas-mysql
       DB_PORT: 3306
       DB_USER: ${DB_USER:-bemas_user}
       DB_PASSWORD: ${DB_PASSWORD:-bemas_password}
       DB_NAME: ${DB_NAME:-bemas_db}
-      DB_SSL: "false"
-      AUTO_MIGRATE: "true"
+      DB_SSL: ${DB_SSL:-false}
+      DB_SSL_REJECT_UNAUTHORIZED: ${DB_SSL_REJECT_UNAUTHORIZED:-true}
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      # Pembayaran: default sandbox internal (isi XENDIT_SECRET_KEY / MIDTRANS_SERVER_KEY di .env jika memakai gateway)
       ENABLE_PAYMENT_SANDBOX: ${ENABLE_PAYMENT_SANDBOX:-true}
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
       MIDTRANS_SERVER_KEY: ${MIDTRANS_SERVER_KEY:-}
@@ -52,11 +59,12 @@ services:
       DEFAULT_DEMO_PASSWORD: ${DEFAULT_DEMO_PASSWORD:-Password123!}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       AI_RATE_LIMIT_PER_MIN: ${AI_RATE_LIMIT_PER_MIN:-20}
+      # Email: auto -> Resend -> Brevo -> SMTP (untuk Mailpit lokal, set SMTP_HOST=bemas-mailpit & SMTP_PORT=1025 dengan --profile mailpit) -> Fallback Log
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-auto}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       BREVO_API_KEY: ${BREVO_API_KEY:-}
       SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_SECURE: ${SMTP_SECURE:-false}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
@@ -70,7 +78,7 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
-        VITE_ENABLE_DEMO_LOGIN: ${VITE_ENABLE_DEMO_LOGIN:-true}
+        VITE_ENABLE_DEMO_LOGIN: ${VITE_ENABLE_DEMO_LOGIN:-false}
     container_name: bemas-web-app
     restart: unless-stopped
     depends_on:
@@ -82,7 +90,7 @@ services:
   bemas-mailpit:
     image: axllent/mailpit:latest
     container_name: bemas-mailpit-dev
-    profiles: ["dev"]
+    profiles: ["mailpit", "dev"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:8025:8025"

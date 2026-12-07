@@ -266,10 +266,11 @@ export const ReportIssuePage: React.FC<ReportIssuePageProps> = ({ currentUser, o
 
             <button
               type="submit"
-              className="w-full sm:w-auto px-6 py-3 bg-[#D64018] hover:bg-[#B83210] text-white rounded-full text-xs sm:text-sm font-bold shadow-sm transition-all active:scale-95 inline-flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isSubmitting}
+              className="w-full sm:w-auto px-6 py-3 bg-[#D64018] hover:bg-[#B83210] disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-full text-xs sm:text-sm font-bold shadow-sm transition-all active:scale-95 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
               <Send className="w-4 h-4" />
-              <span>Kirim Laporan</span>
+              <span>{isSubmitting ? 'Mengirim...' : 'Kirim Laporan'}</span>
             </button>
           </form>
         </div>

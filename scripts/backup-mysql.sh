@@ -6,7 +6,32 @@ umask 077
 # Dapat dijalankan langsung dari cron host VPS:
 # 0 2 * * * /path/to/ippl/scripts/backup-mysql.sh >> /var/log/bemas-backup.log 2>&1
 
-BACKUP_DIR="${BACKUP_DIR:-./backups}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_ENV_FILE="${REPO_ROOT}/.env"
+
+if [ -f "${ROOT_ENV_FILE}" ]; then
+  while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+    line="${raw_line%$'\r'}"
+    line="${line#$'\xEF\xBB\xBF'}"
+    case "${line}" in
+      ''|\#*) continue ;;
+    esac
+    if [[ "${line}" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      val="${BASH_REMATCH[2]}"
+      val="${val#\"}"
+      val="${val%\"}"
+      val="${val#\'}"
+      val="${val%\'}"
+      if [ -z "${!key+x}" ]; then
+        export "${key}=${val}"
+      fi
+    fi
+  done < "${ROOT_ENV_FILE}"
+fi
+
+BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 CONTAINER_NAME="${MYSQL_CONTAINER_NAME:-bemas-mysql-db}"
 DB_NAME="${DB_NAME:-bemas_db}"

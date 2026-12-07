@@ -17,9 +17,18 @@ import {
   ensureRecipeDetails,
   isGenericCameraFileName,
   fetchWithTimeout,
+  validateGeminiApiKey,
+  getLastAiFallbackNotice,
   CURATED_RECIPES
 } from '../services/gemini';
-import { storage } from '../services/storage';
+import {
+  getUserGeminiApiKey,
+  setGeminiLocalMode,
+  setServerGeminiConfigured
+} from '../services/aiPreferences';
+import { estimateIngredientPriceIdr, evaluateBuyVsCook } from '../utils/bemasDecision';
+import { INITIAL_PLACES } from '../data/initialPlaces';
+import { storage, STORAGE_KEYS } from '../services/storage';
 
 describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)', () => {
   beforeEach(() => {
@@ -724,6 +733,78 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       await expect(
         fetchWithTimeout('https://example.com', {}, 15)
       ).rejects.toThrow(/aborted/i);
+    });
+
+    it('Fase 3 Regresi: AI quota 429 tidak retry 5x, auth server key dicek, validate key tanpa Authorization, & estimasi harga Telur Ayam / Kaldu Ayam akurat', async () => {
+      // 1. validateGeminiApiKey tidak mengirim Authorization agar tidak memotong kuota harian user
+      localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, 'jwt-user-token-test');
+      const validateSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: 'AKTIF' }] } }] })
+      } as Response);
+      const validRes = await validateGeminiApiKey('AIzaSyPersonalKey123');
+      expect(validRes.valid).toBe(true);
+      const validateHeaders = validateSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+      expect(validateHeaders['x-goog-api-key']).toBe('AIzaSyPersonalKey123');
+      expect(validateHeaders['Authorization']).toBeUndefined();
+
+      // 2. Toggle Mode Lokal mempertahankan kunci API pribadi
+      storage.setGeminiApiKey('AIzaSySavedPersonalKey');
+      setGeminiLocalMode(true);
+      expect(getUserGeminiApiKey()).toBe('AIzaSySavedPersonalKey');
+      setGeminiLocalMode(false);
+
+      // 3. AI_QUOTA_EXCEEDED (429) berhenti pada 1 request dan mencatat notice fallback
+      vi.restoreAllMocks();
+      const quotaSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: false,
+            code: 'AI_QUOTA_EXCEEDED',
+            error: 'Kuota harian Resep AI tercapai.'
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      const quotaFallback = await generateRecipesWithAI(['Kentang']);
+      expect(quotaSpy).toHaveBeenCalledTimes(1);
+      expect(quotaFallback[0].engineName).toBe('BEMAS Generative Culinary Engine');
+      expect(getLastAiFallbackNotice()?.reason).toBe('quota_exceeded');
+
+      // 4. Server key aktif tanpa login tidak menembak endpoint /ai/generate dan menandai auth_required
+      vi.restoreAllMocks();
+      localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
+      localStorage.removeItem(STORAGE_KEYS.RECIPE_CACHE);
+      setServerGeminiConfigured(true);
+      const noCallSpy = vi.spyOn(globalThis, 'fetch');
+      const guestFallback = await generateRecipesWithAI(['Tempe']);
+      expect(noCallSpy).not.toHaveBeenCalled();
+      expect(guestFallback[0].engineName).toBe('BEMAS Generative Culinary Engine');
+      expect(getLastAiFallbackNotice()?.reason).toBe('auth_required');
+      setServerGeminiConfigured(false);
+
+      // 5. Harga bahan Decision Engine akurat (Telur Ayam = 6000, Air Kaldu Ayam / Saus Ikan = 2000) & savingsIdr = 0 saat override food-waste lebih mahal
+      expect(estimateIngredientPriceIdr('Telur Ayam', 1)).toBe(6000);
+      expect(estimateIngredientPriceIdr('Air Kaldu Ayam / Air Bersih', 1)).toBe(2000);
+      expect(estimateIngredientPriceIdr('Saus Ikan', 1)).toBe(2000);
+      expect(estimateIngredientPriceIdr('Terasi Udang', 1)).toBe(2000);
+
+      const urgentEval = evaluateBuyVsCook({
+        recipe: CURATED_RECIPES[0],
+        detailedIngredients: [
+          { name: 'Daging Sapi', amount: '500g', isMain: true, scaledAmount: '500g', isChecked: false, inPantry: false },
+          { name: 'Udang', amount: '250g', isMain: true, scaledAmount: '250g', isChecked: false, inPantry: false }
+        ],
+        portionCount: 1,
+        baseServings: 1,
+        shelfLifeEstimate: '1-2 hari di kulkas',
+        places: INITIAL_PLACES,
+        userCoords: { lat: -1.1519, lng: 116.8617 }
+      });
+      expect(urgentEval.verdict).toBe('MASAK');
+      expect(urgentEval.estimatedCookCostIdr).toBeGreaterThan(urgentEval.estimatedBuyCostIdr);
+      expect(urgentEval.savingsIdr).toBe(0);
     });
   });
 });

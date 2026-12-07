@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import type { Request, Response } from 'express';
 import { config } from '../src/config/env';
 import { createApp } from '../src/app';

@@ -1,9 +1,13 @@
+# Standalone frontend compose (untuk full stack + MySQL + API gunakan docker-compose.yml di root repo)
 services:
-  bemas-web:
+  bemas-web-standalone:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: bemas-web-app
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:4000}
+        VITE_ENABLE_DEMO_LOGIN: ${VITE_ENABLE_DEMO_LOGIN:-false}
+    container_name: bemas-web-standalone
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:80"
+      - "127.0.0.1:${WEB_PORT:-3001}:80"

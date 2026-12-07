@@ -21,6 +21,7 @@ import {
   saveCachedRecipes,
 } from '../services/gemini';
 import { isNonEdibleChatPrompt } from '../services/agentChat';
+import { configureMockServer, MOCK_PAYMENT_SECRETS } from './mockApiServer';
 import type { Recipe } from '../types';
 
 async function loginAsAdmin() {
@@ -405,5 +406,226 @@ describe('Gemini Culinary Guardrail, Vision, Cache & Chat Hardening', () => {
     expect(fetchSpy).toHaveBeenCalled();
     expect(recipes[0].title).toBe('Omelet API Segar');
     fetchSpy.mockRestore();
+  });
+
+  it('Fase 4 Parity mockApiServer: tokenVersion refresh, IDOR reports/my, 401 admin/pro, AI cache/quota, Xendit/Midtrans webhook & health', async () => {
+    // 1. Health timestamp & admin/pro 401 saat belum login
+    const healthRes = await fetch('/api/v1/health');
+    const healthBody = await healthRes.json();
+    expect(healthRes.status).toBe(200);
+    expect(typeof healthBody.timestamp).toBe('string');
+
+    const unauthAdminPro = await fetch('/api/v1/admin/pro/overview');
+    expect(unauthAdminPro.status).toBe(401);
+
+    // 2. Login -> PATCH /auth/password menghasilkan token baru & token lama otomatis ditolak (tokenVersion)
+    const loginRes = await fetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'giva@student.itk.ac.id', password: DEFAULT_DEMO_PASSWORD })
+    });
+    const loginJson = await loginRes.json();
+    const oldToken = loginJson.token as string;
+    expect(oldToken).toContain(':v0');
+
+    const pwChangeRes = await fetch('/api/v1/auth/password', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${oldToken}`
+      },
+      body: JSON.stringify({ currentPassword: DEFAULT_DEMO_PASSWORD, newPassword: 'PasswordBaru123!' })
+    });
+    const pwChangeJson = await pwChangeRes.json();
+    expect(pwChangeRes.status).toBe(200);
+    expect(pwChangeJson.token).toContain(':v1');
+
+    const staleMeRes = await fetch('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${oldToken}` }
+    });
+    expect(staleMeRes.status).toBe(401);
+
+    const freshToken = pwChangeJson.token as string;
+
+    // 3. GET /reports/my tidak membocorkan laporan anonim dengan email sama (IDOR)
+    await fetch('/api/v1/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Anon',
+        email: 'giva@student.itk.ac.id',
+        category: 'Saran & Lainnya',
+        subject: 'Laporan Anonim Parity',
+        description: 'Laporan ini tanpa token sehingga tidak boleh tampil di reports/my.'
+      })
+    });
+    const myRepRes = await fetch('/api/v1/reports/my', {
+      headers: { Authorization: `Bearer ${freshToken}` }
+    });
+    const myRepJson = await myRepRes.json();
+    expect(myRepRes.status).toBe(200);
+    expect(
+      myRepJson.reports.some((r: { subject: string }) => r.subject === 'Laporan Anonim Parity')
+    ).toBe(false);
+
+    // 4. AI server proxy auth + quota + shared cache
+    configureMockServer({ aiServerKeyConfigured: true });
+    const aiUnauth = await fetch('/api/v1/ai/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload: { contents: [{ parts: [{ text: 'hai' }] }] } })
+    });
+    expect(aiUnauth.status).toBe(401);
+    expect((await aiUnauth.json()).code).toBe('AUTH_REQUIRED');
+
+    for (let i = 0; i < 5; i++) {
+      const okAi = await fetch('/api/v1/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+        body: JSON.stringify({ payload: { contents: [{ parts: [{ text: 'hai' }] }] } })
+      });
+      expect(okAi.status).toBe(200);
+    }
+    const quotaExceeded = await fetch('/api/v1/ai/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+      body: JSON.stringify({ payload: { contents: [{ parts: [{ text: 'hai' }] }] } })
+    });
+    expect(quotaExceeded.status).toBe(429);
+    expect((await quotaExceeded.json()).code).toBe('AI_QUOTA_EXCEEDED');
+
+    const saveCacheRes = await fetch('/api/v1/ai/cache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+      body: JSON.stringify({
+        cacheKey: 'parity-cache-1',
+        ingredientsKey: 'telur',
+        recipes: [
+          {
+            id: 'c-1',
+            title: 'Telur Orak-Arik',
+            description: 'Praktis',
+            matchedIngredients: ['Telur'],
+            additionalIngredients: [],
+            prepTime: '5 Menit',
+            difficulty: 'Mudah',
+            servings: 1,
+            steps: ['Kocok telur lalu masak'],
+            source: 'Curated'
+          }
+        ]
+      })
+    });
+    expect(saveCacheRes.status).toBe(201);
+    const getCacheRes = await fetch('/api/v1/ai/cache/parity-cache-1');
+    expect(getCacheRes.status).toBe(200);
+
+    // 5. Checkout + Webhook Xendit + Cancel clears activePackage/expiry + PUT reminders
+    const freeReminderTest = await fetch('/api/v1/pro/reminders/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}` }
+    });
+    expect(freeReminderTest.status).toBe(403);
+
+    const checkoutRes = await fetch('/api/v1/pro/subscriptions/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+      body: JSON.stringify({ packageId: 'monthly_15k' })
+    });
+    const txId = (await checkoutRes.json()).transaction.id as string;
+
+    const xenditBadAmt = await fetch('/api/v1/pro/subscriptions/webhook/xendit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-callback-token': MOCK_PAYMENT_SECRETS.xenditCallbackToken
+      },
+      body: JSON.stringify({ data: { reference_id: txId, status: 'SUCCEEDED', amount: 100, currency: 'IDR' } })
+    });
+    expect(xenditBadAmt.status).toBe(400);
+
+    const xenditOk = await fetch('/api/v1/pro/subscriptions/webhook/xendit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-callback-token': MOCK_PAYMENT_SECRETS.xenditCallbackToken
+      },
+      body: JSON.stringify({ data: { reference_id: txId, status: 'SUCCEEDED', amount: 15000, currency: 'IDR' } })
+    });
+    expect(xenditOk.status).toBe(200);
+
+    const putReminderRes = await fetch('/api/v1/pro/reminders/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+      body: JSON.stringify({ reminderChannels: { webPush: true, email: true, telegram: true } })
+    });
+    expect(putReminderRes.status).toBe(200);
+
+    const proReminderTest = await fetch('/api/v1/pro/reminders/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}` }
+    });
+    const proReminderJson = await proReminderTest.json();
+    expect(proReminderTest.status).toBe(200);
+    expect(proReminderJson.dispatched).toEqual({ webPush: false, email: true, telegram: false });
+
+    const cancelRes = await fetch('/api/v1/pro/subscriptions/cancel', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}` }
+    });
+    const cancelJson = await cancelRes.json();
+    expect(cancelRes.status).toBe(200);
+    expect(cancelJson.state.activePackage).toBeNull();
+    expect(cancelJson.state.subscriptionEndsAt).toBeNull();
+
+    // 6. Webhook Midtrans SHA-512 + GET /admin/osm/nearby
+    const checkoutSemRes = await fetch('/api/v1/pro/subscriptions/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${freshToken}` },
+      body: JSON.stringify({ packageId: 'semester_59k' })
+    });
+    const semTxId = (await checkoutSemRes.json()).transaction.id as string;
+    const rawSigInput = `${semTxId}20059000.00${MOCK_PAYMENT_SECRETS.midtransServerKey}`;
+    const sigBuf = await globalThis.crypto.subtle.digest('SHA-512', new TextEncoder().encode(rawSigInput));
+    const sigHex = Array.from(new Uint8Array(sigBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const badMidtrans = await fetch('/api/v1/pro/subscriptions/webhook/midtrans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        order_id: semTxId,
+        status_code: '200',
+        gross_amount: '59000.00',
+        transaction_status: 'settlement',
+        signature_key: 'bad-signature'
+      })
+    });
+    expect(badMidtrans.status).toBe(401);
+
+    const okMidtrans = await fetch('/api/v1/pro/subscriptions/webhook/midtrans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        order_id: semTxId,
+        status_code: '200',
+        gross_amount: '59000.00',
+        transaction_status: 'settlement',
+        signature_key: sigHex
+      })
+    });
+    expect(okMidtrans.status).toBe(200);
+    expect((await okMidtrans.json()).transaction.status).toBe('paid');
+
+    const adminLoginRes = await fetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@bemas.id', password: DEFAULT_DEMO_PASSWORD })
+    });
+    const adminToken = (await adminLoginRes.json()).token as string;
+    const osmRes = await fetch('/api/v1/admin/osm/nearby?lat=-1.1525&lng=116.863&radius=2000', {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    expect(osmRes.status).toBe(200);
+    expect((await osmRes.json()).radiusMeters).toBe(2000);
   });
 });

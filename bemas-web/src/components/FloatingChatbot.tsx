@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { ChatMessage, User } from '../types';
 import {
-  sendAgentMessage,
+  sendAgentMessageDetailed,
   formatChatTime,
   INITIAL_CHAT_SUGGESTIONS
 } from '../services/agentChat';
@@ -34,6 +34,8 @@ export function FloatingChatbot({
   const [inputMessage, setInputMessage] = useState('');
   const [isThinking, setIsThinking] = useState(false);
   const [hasUnreadIndicator, setHasUnreadIndicator] = useState(false);
+  const [chatStatusNotice, setChatStatusNotice] = useState<string | null>(null);
+  const [lastReplySource, setLastReplySource] = useState<'gemini' | 'local' | null>(null);
 
   const chatSessionRef = useRef(0);
   const isThinkingRef = useRef(false);
@@ -78,6 +80,8 @@ export function FloatingChatbot({
       setInputMessage('');
       setIsThinking(false);
       setHasUnreadIndicator(false);
+      setChatStatusNotice(null);
+      setLastReplySource(null);
     }
   }, [currentUser?.id]);
 
@@ -128,13 +132,15 @@ export function FloatingChatbot({
     setIsThinking(true);
 
     try {
-      const replyText = await sendAgentMessage(text, historySnapshot);
+      const reply = await sendAgentMessageDetailed(text, historySnapshot);
       if (chatSessionRef.current !== activeSession) return;
 
+      setLastReplySource(reply.source);
+      setChatStatusNotice(reply.notice ?? null);
       const agentMsg: ChatMessage = {
         id: `msg-agent-${Date.now()}-${++msgSeqRef.current}`,
         sender: 'agent',
-        text: replyText,
+        text: reply.text,
         timestamp: formatChatTime()
       };
       setMessages(prev => [...prev, agentMsg]);
@@ -170,6 +176,8 @@ export function FloatingChatbot({
     setInputMessage('');
     setIsThinking(false);
     setHasUnreadIndicator(false);
+    setChatStatusNotice(null);
+    setLastReplySource(null);
   };
 
   // Render inline markdown (**bold** and *italic*) cleanly per bubble theme
@@ -511,6 +519,24 @@ export function FloatingChatbot({
 
             <div ref={messagesEndRef} />
           </div>
+
+          {chatStatusNotice && (
+            <div
+              role="status"
+              className="px-3.5 py-2 bg-[#FAF6F0] border-t border-[#EAE0D5] text-[10px] text-[#6B5E57] flex items-center justify-between gap-2"
+            >
+              <span className="leading-snug">{chatStatusNotice}</span>
+              <span
+                className={`px-2 py-0.5 rounded-full font-bold shrink-0 border ${
+                  lastReplySource === 'gemini'
+                    ? 'bg-[#EAF4EE] text-[#1B5E43] border-[#CFE3D6]'
+                    : 'bg-white text-[#6B5E57] border-[#EAE0D5]'
+                }`}
+              >
+                {lastReplySource === 'gemini' ? 'Live Gemini' : 'Engine Lokal'}
+              </span>
+            </div>
+          )}
 
           {/* AREA INPUT (Terletak di bagian paling bawah) */}
           <footer className="p-3 bg-white border-t border-[#EAE0D5] flex-shrink-0">

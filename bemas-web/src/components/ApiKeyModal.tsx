@@ -22,6 +22,7 @@ import {
   setGeminiLocalMode
 } from '../services/aiPreferences';
 import { validateGeminiApiKey, resetGeminiModelCache } from '../services/gemini';
+import { getAuthToken } from '../services/apiClient';
 
 interface ApiKeyModalProps {
   isOpen: boolean;
@@ -146,7 +147,6 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose }) => 
     setIsValidating(false);
     setGeminiLocalMode(true);
     resetGeminiModelCache();
-    setApiKey('');
     setValidationResult(null);
     setIsSaved(false);
     onClose();
@@ -165,11 +165,9 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose }) => 
   const isLocalMode = isGeminiLocalMode();
   const isEnvKeyActive = isUsingEnvGeminiKey();
   const isServerKeyActive = !isLocalMode && !getUserGeminiApiKey() && isServerGeminiConfigured();
+  const isAuthenticated = Boolean(getAuthToken());
   const canResumeLiveAi =
-    isLocalMode &&
-    (isServerGeminiConfigured() ||
-      Boolean((import.meta as unknown as { env?: { VITE_GEMINI_API_KEY?: string } }).env?.VITE_GEMINI_API_KEY?.trim()) ||
-      getUserGeminiApiKey().length > 0);
+    isLocalMode && (isServerGeminiConfigured() || getUserGeminiApiKey().length > 0);
   const hasSavedOrTypedKey =
     !isLocalMode && (apiKey.trim().length > 0 || getGeminiApiKey().length > 0 || isServerKeyActive);
 
@@ -211,6 +209,11 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose }) => 
             Google Gemini Flash
           </code>{' '}
           secara langsung saat Anda meminta rekomendasi resep kreatif atau berdiskusi dengan Chef AI.
+          {isServerKeyActive && !isAuthenticated && (
+            <span className="block mt-1.5 text-[11px] font-medium text-[#D9461E]">
+              Server memiliki API key bersama (wajib login akun BEMAS untuk menggunakannya), atau isi API key pribadi Anda di bawah agar dapat dipakai kapan saja.
+            </span>
+          )}
         </p>
 
         <form onSubmit={handleSave} className="space-y-4 text-xs">

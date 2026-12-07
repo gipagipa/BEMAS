@@ -158,7 +158,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
-  const [comparePriority, setComparePriority] = useState<ComparePriority>('nearest');
+  const [comparePriority, setComparePriority] = useState<ComparePriority>('cheapest');
   const [activeScenario, setActiveScenario] = useState<DecisionScenario>('hemat');
 
   const greetingInfo = useMemo(() => getIndonesianGreeting(), []);
@@ -365,7 +365,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   const savingsAmount =
     comparisonSpotEntry && comparisonSpotEntry.startingPrice > estimatedHomeCost
       ? comparisonSpotEntry.startingPrice - estimatedHomeCost
-      : 7000;
+      : 0;
 
   const verdictWinner: 'MASAK' | 'BELI' =
     activeScenario === 'praktis' || activeScenario === 'cepat' ? 'BELI' : 'MASAK';
@@ -634,11 +634,20 @@ export const HomePage: React.FC<HomePageProps> = ({
               <p className="text-xs sm:text-sm text-[#4A3F3A] leading-relaxed mt-0.5">
                 {verdictWinner === 'MASAK' ? (
                   <span>
-                    Masak sendiri lebih hemat sekitar{' '}
-                    <strong className="font-display font-bold text-[#1B5E43]">
-                      {formatRupiah(savingsAmount)}/porsi
-                    </strong>{' '}
-                    dengan estimasi siap dalam {featuredHomeRecipe.prepTime}
+                    {savingsAmount > 0 ? (
+                      <>
+                        Masak sendiri lebih hemat sekitar{' '}
+                        <strong className="font-display font-bold text-[#1B5E43]">
+                          {formatRupiah(savingsAmount)}/porsi
+                        </strong>{' '}
+                        dengan estimasi siap dalam {featuredHomeRecipe.prepTime}
+                      </>
+                    ) : (
+                      <>
+                        Masak sendiri (~{formatRupiah(estimatedHomeCost)}/porsi) siap dalam{' '}
+                        {featuredHomeRecipe.prepTime}
+                      </>
+                    )}
                     {userMealBudgetIdr !== null &&
                       ` (sisa ${formatRupiah(Math.max(0, userMealBudgetIdr - estimatedHomeCost))} dari budget)`}
                     .

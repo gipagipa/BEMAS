@@ -16,7 +16,7 @@ import {
   activateSevenDayTrial,
   buildReminders,
   consumeIngredientsFromPantry,
-  createInitialProState,
+  createInitialProStateForUser,
   estimateShelfLifeDays,
   generateSevenDayMealPlans,
   getTodayIsoDate,
@@ -45,13 +45,28 @@ function parseOptionalNonNegativeIdr(value: unknown, fallback = 18000): number {
     return fallback;
   }
   const rawCost = Number(value);
-  return Number.isFinite(rawCost) && rawCost >= 0 ? Math.round(rawCost) : fallback;
+  return Number.isFinite(rawCost) && rawCost >= 0 ? Math.min(50_000_000, Math.round(rawCost)) : fallback;
+}
+
+async function fetchWithAbortTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10000
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createProRouter(
   store: BemasDataStore,
   mailSender: MailSender,
-  authenticateJWT: AuthMiddleware = defaultAuthenticateJWT
+  authenticateJWT: AuthMiddleware = defaultAuthenticateJWT,
+  enableRateLimit = config.nodeEnv !== 'test'
 ): Router {
   const router = express.Router();
 
@@ -60,7 +75,7 @@ export function createProRouter(
     max: 5,
     standardHeaders: true,
     legacyHeaders: false,
-    skip: () => config.nodeEnv === 'test',
+    skip: () => !enableRateLimit || config.nodeEnv === 'test',
     message: {
       success: false,
       error: 'Terlalu banyak percobaan pengiriman pengingat. Silakan tunggu beberapa menit.'
@@ -72,6 +87,7 @@ export function createProRouter(
     max: 60,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: () => !enableRateLimit || config.nodeEnv === 'test',
     message: {
       success: false,
       error: 'Terlalu banyak permintaan webhook.'
@@ -96,26 +112,7 @@ export function createProRouter(
 
   const loadOrCreateUserState = async (userId: string): Promise<UserProState> => {
     const existing = await store.getProState(userId);
-    let baseState: UserProState;
-    if (existing) {
-      baseState = existing;
-    } else {
-      baseState = createInitialProState(userId);
-      if (userId === 'usr-pro-1' || userId === 'usr-pro-2') {
-        const isSemester = userId === 'usr-pro-2';
-        baseState = {
-          ...baseState,
-          planTier: 'pro',
-          subscriptionStatus: 'active',
-          activePackage: isSemester ? 'semester_59k' : 'monthly_15k',
-          subscriptionEndsAt: Date.now() + (isSemester ? 180 : 30) * DAY_MS,
-          preferences: {
-            ...baseState.preferences,
-            onboardingCompleted: true
-          }
-        };
-      }
-    }
+    const baseState = existing ?? createInitialProStateForUser(userId);
     const reconciled = reconcileProStateOnLoad(baseState);
     if (!existing || JSON.stringify(reconciled) !== JSON.stringify(existing)) {
       await store.saveProState(reconciled);
@@ -346,22 +343,34 @@ export function createProRouter(
         res.status(200).json({ success: true, transaction: samePkgTx, reused: true });
         return;
       }
+      const getMidtransBaseUrl = () =>
+        config.midtransIsProduction ? 'https://api.midtrans.com' : 'https://api.sandbox.midtrans.com';
+      const getMidtransAuthHeader = () =>
+        `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`;
+
       if (activePending.length > 0) {
         await Promise.all(
-          activePending.map(t => store.updatePaymentTransactionStatus(t.id, 'cancelled', null))
+          activePending.map(async t => {
+            if (config.midtransServerKey) {
+              try {
+                await fetchWithAbortTimeout(`${getMidtransBaseUrl()}/v2/${encodeURIComponent(t.id)}/cancel`, {
+                  method: 'POST',
+                  headers: { Authorization: getMidtransAuthHeader(), Accept: 'application/json' }
+                });
+              } catch {
+                // Abaikan error jaringan saat cancel tagihan lama di gateway
+              }
+            }
+            return store.updatePaymentTransactionStatus(t.id, 'cancelled', null);
+          })
         );
       }
 
       const txId = `tx-qris-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       let qrisCode = `BEMAS-QRIS|${pkg.id}|RP${pkg.priceIdr}|${txId}`;
 
-      const getMidtransBaseUrl = () =>
-        config.midtransIsProduction ? 'https://api.midtrans.com' : 'https://api.sandbox.midtrans.com';
-      const getMidtransAuthHeader = () =>
-        `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`;
-
       if (config.midtransServerKey) {
-        const midtransRes = await fetch(`${getMidtransBaseUrl()}/v2/charge`, {
+        const midtransRes = await fetchWithAbortTimeout(`${getMidtransBaseUrl()}/v2/charge`, {
           method: 'POST',
           headers: {
             Authorization: getMidtransAuthHeader(),
@@ -402,7 +411,7 @@ export function createProRouter(
         qrisCode = resolvedQr;
       } else if (config.xenditSecretKey) {
         const authHeader = `Basic ${Buffer.from(`${config.xenditSecretKey}:`).toString('base64')}`;
-        const xenditRes = await fetch('https://api.xendit.co/qr_codes', {
+        const xenditRes = await fetchWithAbortTimeout('https://api.xendit.co/qr_codes', {
           method: 'POST',
           headers: {
             Authorization: authHeader,
@@ -429,6 +438,13 @@ export function createProRouter(
           return;
         }
         qrisCode = xenditData.qr_string;
+      } else if (!config.enablePaymentSandbox) {
+        res.status(503).json({
+          success: false,
+          code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          error: 'Gateway pembayaran belum dikonfigurasi pada server produksi.'
+        });
+        return;
       }
 
       const tx: PaymentTransaction = {
@@ -468,7 +484,7 @@ export function createProRouter(
           const midtransBaseUrl = config.midtransIsProduction
             ? 'https://api.midtrans.com'
             : 'https://api.sandbox.midtrans.com';
-          const statusRes = await fetch(
+          const statusRes = await fetchWithAbortTimeout(
             `${midtransBaseUrl}/v2/${encodeURIComponent(reconciledTx.id)}/status`,
             {
               headers: {
@@ -557,7 +573,7 @@ export function createProRouter(
           const midtransBaseUrl = config.midtransIsProduction
             ? 'https://api.midtrans.com'
             : 'https://api.sandbox.midtrans.com';
-          await fetch(`${midtransBaseUrl}/v2/${encodeURIComponent(reconciledTx.id)}/cancel`, {
+          await fetchWithAbortTimeout(`${midtransBaseUrl}/v2/${encodeURIComponent(reconciledTx.id)}/cancel`, {
             method: 'POST',
             headers: {
               Authorization: `Basic ${Buffer.from(`${config.midtransServerKey}:`).toString('base64')}`,
@@ -646,6 +662,11 @@ export function createProRouter(
         return;
       }
 
+      if (rawStatus === 'paid' && providedAmountRaw === undefined) {
+        res.status(400).json({ success: false, error: 'Nominal pembayaran wajib disertakan pada webhook.' });
+        return;
+      }
+
       if (rawStatus === 'failed') {
         const failedTx = await store.updatePaymentTransactionStatus(tx.id, 'failed', null);
         res.json({ success: true, transaction: failedTx });
@@ -702,17 +723,35 @@ export function createProRouter(
         return;
       }
 
-      const tx = await reconcileTransactionExpiry(rawTx);
-      if (rawStatus === 'SUCCEEDED' || rawStatus === 'COMPLETED' || rawStatus === 'PAID') {
-        if (tx.status === 'paid') {
-          res.status(200).json({ success: true, idempotent: true, transaction: tx });
+      const isPaidStatus =
+        rawStatus === 'SUCCEEDED' || rawStatus === 'COMPLETED' || rawStatus === 'PAID';
+      if (payload?.currency !== undefined && String(payload.currency).toUpperCase() !== 'IDR') {
+        res.status(400).json({ success: false, error: 'Mata uang pembayaran Xendit harus IDR.' });
+        return;
+      }
+      const providedAmountRaw = payload?.amount ?? payload?.paid_amount;
+      if (providedAmountRaw !== undefined) {
+        const providedAmount = Number(providedAmountRaw);
+        if (!Number.isFinite(providedAmount) || Math.round(providedAmount) !== rawTx.amountIdr) {
+          res.status(400).json({ success: false, error: 'Nominal pembayaran Xendit tidak sesuai dengan tagihan.' });
           return;
         }
-        if (tx.status !== 'pending') {
-          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau kedaluwarsa.' });
+      }
+
+      if (isPaidStatus) {
+        if (rawTx.status === 'paid') {
+          res.status(200).json({ success: true, idempotent: true, transaction: rawTx });
           return;
         }
-        const settled = await settlePaidTransaction(tx);
+        if (config.xenditSecretKey && providedAmountRaw === undefined) {
+          res.status(400).json({ success: false, error: 'Nominal pembayaran Xendit wajib disertakan.' });
+          return;
+        }
+        if (rawTx.status !== 'pending') {
+          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau dibatalkan.' });
+          return;
+        }
+        const settled = await settlePaidTransaction(rawTx);
         if (!settled) {
           res.status(200).json({ success: true, idempotent: true });
           return;
@@ -721,6 +760,7 @@ export function createProRouter(
         return;
       }
 
+      const tx = await reconcileTransactionExpiry(rawTx);
       if ((rawStatus === 'FAILED' || rawStatus === 'EXPIRED') && tx.status === 'pending') {
         await store.updatePaymentTransactionStatus(
           tx.id,
@@ -779,19 +819,18 @@ export function createProRouter(
         return;
       }
 
-      const tx = await reconcileTransactionExpiry(rawTx);
       const isPaidStatus = txStatus === 'settlement' || (txStatus === 'capture' && fraudStatus !== 'challenge');
 
       if (isPaidStatus) {
-        if (tx.status === 'paid') {
-          res.status(200).json({ success: true, idempotent: true, transaction: tx });
+        if (rawTx.status === 'paid') {
+          res.status(200).json({ success: true, idempotent: true, transaction: rawTx });
           return;
         }
-        if (tx.status !== 'pending') {
-          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau kedaluwarsa.' });
+        if (rawTx.status !== 'pending') {
+          res.status(409).json({ success: false, error: 'Transaksi sudah diproses atau dibatalkan.' });
           return;
         }
-        const settled = await settlePaidTransaction(tx);
+        const settled = await settlePaidTransaction(rawTx);
         if (!settled) {
           res.status(200).json({ success: true, idempotent: true });
           return;
@@ -800,6 +839,7 @@ export function createProRouter(
         return;
       }
 
+      const tx = await reconcileTransactionExpiry(rawTx);
       if ((txStatus === 'expire' || txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'failure') && tx.status === 'pending') {
         const mappedStatus =
           txStatus === 'expire' ? 'expired' : txStatus === 'cancel' ? 'cancelled' : 'failed';
@@ -825,6 +865,9 @@ export function createProRouter(
         ...state,
         planTier: 'free',
         subscriptionStatus: 'cancelled',
+        activePackage: null,
+        trialEndsAt: null,
+        subscriptionEndsAt: null,
         cancelledAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
@@ -868,7 +911,7 @@ export function createProRouter(
         return;
       }
 
-      if (targetPlan.status === action && (action === 'cooked' || action === 'dined_out')) {
+      if (targetPlan.status === action) {
         const [places, transactions] = await Promise.all([
           store.listPlaces({ includeDeleted: false }),
           store.listPaymentTransactions(userId)
@@ -881,16 +924,25 @@ export function createProRouter(
       }
 
       let nextPantry = state.pantry;
-      const nextLogs = [...state.dineOutLogs];
+      const nextLogs = state.dineOutLogs.filter(l => l.mealPlanId !== targetPlan.id);
       const nextPlans = [...state.mealPlans];
 
       if (action === 'cooked') {
-        nextPlans[idx] = { ...targetPlan, status: 'cooked' };
-        nextPantry = consumeIngredientsFromPantry(
-          nextPantry,
-          [...targetPlan.recipe.matchedIngredients, ...targetPlan.recipe.additionalIngredients],
-          nowMs
-        );
+        nextPlans[idx] = {
+          ...targetPlan,
+          status: 'cooked',
+          pantryConsumed: true,
+          dineOutPlaceId: undefined,
+          dineOutPlaceName: undefined,
+          dineOutCostIdr: undefined
+        };
+        if (!targetPlan.pantryConsumed) {
+          nextPantry = consumeIngredientsFromPantry(
+            nextPantry,
+            [...targetPlan.recipe.matchedIngredients, ...targetPlan.recipe.additionalIngredients],
+            nowMs
+          );
+        }
       } else {
         const dineCost =
           action === 'dined_out'
@@ -899,11 +951,18 @@ export function createProRouter(
         nextPlans[idx] = {
           ...targetPlan,
           status: action,
-          ...(dineCost !== undefined ? { dineOutCostIdr: dineCost } : {})
+          ...(dineCost !== undefined
+            ? { dineOutCostIdr: dineCost }
+            : {
+                dineOutPlaceId: undefined,
+                dineOutPlaceName: undefined,
+                dineOutCostIdr: undefined
+              })
         };
         if (action === 'dined_out' && dineCost !== undefined) {
           nextLogs.unshift({
             id: `dine-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            mealPlanId: targetPlan.id,
             placeId: typeof req.body?.placeId === 'string' ? req.body.placeId : 'manual-dine',
             placeName: sanitizeText(String(req.body?.placeName || 'Makan di Luar')) || 'Makan di Luar',
             menuName: 'Pilihan Menu Harian',
@@ -1022,7 +1081,15 @@ export function createProRouter(
         pantry: nextPantry,
         updatedAt: new Date(nowMs).toISOString()
       };
-      nextState.mealPlans = replanPendingDaysForPantry(nextState, nowMs);
+      const replanned = replanPendingDaysForPantry(nextState, nowMs);
+      if (state.planTier === 'free') {
+        const today = getTodayIsoDate(nowMs);
+        nextState.mealPlans = nextState.mealPlans.map((orig, idx) =>
+          orig.date <= today ? replanned[idx] ?? orig : orig
+        );
+      } else {
+        nextState.mealPlans = replanned;
+      }
       nextState.shoppingList = recomputeShoppingList(nextState.mealPlans, nextState.pantry, nextState.shoppingList);
       await store.saveProState(nextState);
 
@@ -1050,8 +1117,16 @@ export function createProRouter(
         return;
       }
 
+      if (state.usage.monthlyPhotosUsed >= 30) {
+        res.status(429).json({
+          success: false,
+          error: 'Kuota bulanan 30 foto struk/kulkas telah habis. Coba lagi bulan depan.'
+        });
+        return;
+      }
+
       const rawNames: string[] = Array.isArray(req.body?.detectedIngredients)
-        ? req.body.detectedIngredients.map((v: unknown) => sanitizeText(String(v))).filter(Boolean)
+        ? req.body.detectedIngredients.map((v: unknown) => sanitizeText(String(v))).filter(Boolean).slice(0, 30)
         : [];
       if (rawNames.length === 0) {
         res.status(400).json({
@@ -1303,7 +1378,7 @@ export function createProRouter(
         return;
       }
 
-      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 30) : [];
       if (items.length === 0) {
         res.status(400).json({ success: false, error: 'Minimal 1 bahan belanjaan harus dikonfirmasi.' });
         return;
@@ -1321,7 +1396,9 @@ export function createProRouter(
             name,
             quantityLevel: level as PantryQuantityLevel,
             shelfLifeDays:
-              Number.isFinite(shelfDays) && shelfDays >= 1 ? Math.round(shelfDays) : estimateShelfLifeDays(name),
+              Number.isFinite(shelfDays) && shelfDays >= 1
+                ? Math.min(365, Math.round(shelfDays))
+                : estimateShelfLifeDays(name),
             source: 'receipt' as const
           };
         })
@@ -1436,9 +1513,9 @@ export function createProRouter(
           success: true,
           reminders,
           dispatched: {
-            webPush: state.preferences.reminderChannels.webPush,
+            webPush: false,
             email: emailDispatched,
-            telegram: state.preferences.reminderChannels.telegram
+            telegram: false
           }
         });
       } catch (err) {
@@ -1525,6 +1602,9 @@ export function createProRouter(
             ...state,
             planTier: 'free',
             subscriptionStatus: 'cancelled',
+            activePackage: null,
+            trialEndsAt: null,
+            subscriptionEndsAt: null,
             cancelledAt: new Date(nowMs).toISOString(),
             updatedAt: new Date(nowMs).toISOString()
           };

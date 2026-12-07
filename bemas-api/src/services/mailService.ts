@@ -150,16 +150,16 @@ async function sendViaBrevo(cfg: AppConfig, payload: RawEmailPayload): Promise<M
 }
 
 async function sendViaSmtp(cfg: AppConfig, payload: RawEmailPayload): Promise<MailSendResult> {
+  const transporter = nodemailer.createTransport({
+    host: cfg.smtpHost,
+    port: cfg.smtpPort,
+    secure: cfg.smtpSecure,
+    ...(cfg.smtpUser ? { auth: { user: cfg.smtpUser, pass: cfg.smtpPass } } : {}),
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 10000
+  });
   try {
-    const transporter = nodemailer.createTransport({
-      host: cfg.smtpHost,
-      port: cfg.smtpPort,
-      secure: cfg.smtpSecure,
-      ...(cfg.smtpUser ? { auth: { user: cfg.smtpUser, pass: cfg.smtpPass } } : {}),
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 10000
-    });
     await transporter.sendMail({
       from: cfg.mailFrom,
       to: payload.to,
@@ -174,6 +174,8 @@ async function sendViaSmtp(cfg: AppConfig, payload: RawEmailPayload): Promise<Ma
       provider: 'smtp',
       error: err instanceof Error ? err.message : 'Gagal mengirim email via SMTP'
     };
+  } finally {
+    transporter.close();
   }
 }
 
@@ -199,7 +201,16 @@ async function dispatchEmail(cfg: AppConfig, payload: RawEmailPayload): Promise<
   }
 
   if (cfg.nodeEnv !== 'test') {
-    console.info(`[bemas-mail:log] to=${payload.to} subject="${payload.subject}"`);
+    console.info(
+      JSON.stringify({
+        event: 'bemas_mail_fallback_log',
+        provider: 'log',
+        to: payload.to,
+        subject: sanitizeEmailSubject(payload.subject),
+        reason: lastFailedResult?.error ?? 'no_email_provider_configured',
+        timestamp: new Date().toISOString()
+      })
+    );
     if (cfg.nodeEnv === 'development' && payload.devResetUrl) {
       console.info(`[bemas-mail:dev-reset-url] ${payload.devResetUrl}`);
     }

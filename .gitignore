@@ -11,10 +11,13 @@ dist/
 dist-ssr/
 *.local
 
-# Environment variables
+# Environment variables & sensitive local secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+backup_codes.csv
+backups/
+*.sql.gz
 
 # Editor directories and files
 .vscode/*

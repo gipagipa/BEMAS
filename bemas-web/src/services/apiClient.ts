@@ -55,6 +55,15 @@ export function updateStoredSessionUser(user: User): void {
   notifyStorageSync('auth');
 }
 
+// 2c. Memperbarui profil dan token JWT setelah ganti sandi tanpa memutus sesi aktif
+export function refreshAuthSession(user: User, token: string): void {
+  const hasLocalToken = Boolean(safeGetItem(STORAGE_KEYS.AUTH_TOKEN, false));
+  const useSession = !hasLocalToken;
+  safeSetItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(user), useSession);
+  safeSetItem(STORAGE_KEYS.AUTH_TOKEN, token, useSession);
+  notifyStorageSync('auth');
+}
+
 // 3. Menghapus sesi saat logout atau token ditolak server (401)
 export function clearAuthSession(): void {
   safeRemoveItem(STORAGE_KEYS.CURRENT_USER, false);

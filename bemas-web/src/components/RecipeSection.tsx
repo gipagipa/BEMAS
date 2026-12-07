@@ -63,6 +63,8 @@ import {
   detectAndGenerateRecipesFromImage,
   extractIngredientsFromPrompt,
   isGenericCameraFileName,
+  getLastAiFallbackNotice,
+  AiFallbackNotice,
   CulinaryGuardrailError
 } from '../services/gemini';
 
@@ -364,6 +366,7 @@ export const RecipeSection: React.FC<RecipeSectionProps> = ({
       : initialSession?.selectedRecipeId ?? ''
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [aiStatusNotice, setAiStatusNotice] = useState<AiFallbackNotice | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // State Unggah Foto Bahan & Deteksi Kesegaran + Resep
@@ -774,6 +777,7 @@ useEffect(() => {
 
   const handleClearIngredients = () => {
     setErrorMessage(null);
+    setAiStatusNotice(null);
     setActiveIngredients([]);
     setRecipes([]);
     setSelectedRecipeId('');
@@ -817,6 +821,7 @@ useEffect(() => {
       if (!isMountedRef.current || recipeReqIdRef.current !== reqId) return;
       const results = rawResults.map(ensureRecipeDetails);
       setRecipes(results);
+      setAiStatusNotice(getLastAiFallbackNotice());
       if (results.length > 0) {
         selectRecipeAndResetPortions(results[0], true);
       } else {
@@ -869,6 +874,7 @@ useEffect(() => {
       }
       const detailed = detectedRecipes.map(ensureRecipeDetails);
       setDetectionResult(detection);
+      setAiStatusNotice(getLastAiFallbackNotice());
       setActiveIngredients(detection.detectedIngredients);
       setRecipes(detailed);
       if (detailed.length > 0) {
@@ -1518,6 +1524,38 @@ useEffect(() => {
             <span>{errorMessage}</span>
           </div>
         )}
+
+        {aiStatusNotice &&
+          (aiStatusNotice.reason === 'auth_required' ||
+            aiStatusNotice.reason === 'quota_exceeded' ||
+            aiStatusNotice.reason === 'unavailable') && (
+            <div
+              role="status"
+              className="p-3 rounded-2xl bg-[#FAF6F0] border border-[#E8DDD2] text-[#4A3F3A] text-xs flex flex-wrap items-center justify-between gap-2.5"
+            >
+              <span className="font-medium leading-relaxed">{aiStatusNotice.message}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                {aiStatusNotice.reason === 'auth_required' && !currentUser && onRequireLogin && (
+                  <button
+                    type="button"
+                    onClick={onRequireLogin}
+                    className="px-3 py-1 rounded-full bg-[#D64018] text-white text-[11px] font-semibold cursor-pointer hover:bg-[#B83210]"
+                  >
+                    Masuk Akun
+                  </button>
+                )}
+                {onOpenApiKeyModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenApiKeyModal}
+                    className="px-3 py-1 rounded-full bg-white border border-[#E8DDD2] text-[#1B1411] text-[11px] font-semibold cursor-pointer hover:border-[#D64018]"
+                  >
+                    Atur API Key
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
         {/* Hidden Multi-Photo Input */}
         <input
@@ -2416,7 +2454,18 @@ useEffect(() => {
                   />
                 </div>
                 <p className="text-[11px] text-[#63564F] flex items-center justify-between gap-2 px-1">
-                  <span className="truncate">{featuredRecipe.engineName || 'Resep Pilihan BEMAS'}</span>
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 border ${
+                        featuredRecipe.engineName?.includes('Gemini')
+                          ? 'bg-[#EAF4EE] text-[#1B5E43] border-[#CFE3D6]'
+                          : 'bg-[#FAF6F0] text-[#63564F] border-[#E8DDD2]'
+                      }`}
+                    >
+                      {featuredRecipe.engineName?.includes('Gemini') ? 'Live AI' : 'Lokal'}
+                    </span>
+                    <span className="truncate">{featuredRecipe.engineName || 'Resep Pilihan BEMAS'}</span>
+                  </span>
                   {matchedInPantryCount > 0 && (
                     <span className="font-semibold text-[#1B5E43] shrink-0">
                       {matchedInPantryCount} bahan siap di dapur

@@ -18,7 +18,11 @@ import {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
-function buildAiHeaders(apiKey = '', includeJsonContentType = false): Record<string, string> {
+function buildAiHeaders(
+  apiKey = '',
+  includeJsonContentType = false,
+  includeAuth = true
+): Record<string, string> {
   const headers: Record<string, string> = {};
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';
@@ -27,11 +31,57 @@ function buildAiHeaders(apiKey = '', includeJsonContentType = false): Record<str
   if (cleanKey) {
     headers['x-goog-api-key'] = cleanKey;
   }
-  const authToken = getAuthToken();
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
+  if (includeAuth) {
+    const authToken = getAuthToken();
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
   }
   return headers;
+}
+
+export interface AiFallbackNotice {
+  reason: 'auth_required' | 'quota_exceeded' | 'no_api_key' | 'local_mode' | 'unavailable';
+  message: string;
+}
+
+let lastAiFallbackNotice: AiFallbackNotice | null = null;
+
+export function getLastAiFallbackNotice(): AiFallbackNotice | null {
+  return lastAiFallbackNotice;
+}
+
+export function clearLastAiFallbackNotice(): void {
+  lastAiFallbackNotice = null;
+}
+
+export function hasRemoteAiCredentials(apiKey = getGeminiApiKey()): {
+  canCall: boolean;
+  missingAuthForServerKey: boolean;
+} {
+  if (isGeminiLocalMode()) {
+    return { canCall: false, missingAuthForServerKey: false };
+  }
+  if (apiKey.trim().length > 0) {
+    return { canCall: true, missingAuthForServerKey: false };
+  }
+  if (isServerGeminiConfigured()) {
+    const hasAuth = Boolean(getAuthToken());
+    return { canCall: hasAuth, missingAuthForServerKey: !hasAuth };
+  }
+  return { canCall: false, missingAuthForServerKey: false };
+}
+
+export async function parseAiBackendError(
+  response: Response
+): Promise<{ message: string; code: string }> {
+  const errData = await response.json().catch(() => null);
+  const message: string =
+    errData?.error?.message ||
+    (typeof errData?.error === 'string' ? errData.error : '') ||
+    `HTTP ${response.status} (${response.statusText})`;
+  const code: string = typeof errData?.code === 'string' ? errData.code : '';
+  return { message, code };
 }
 
 function hasKeywordWord(text: string, keyword: string): boolean {
@@ -1111,7 +1161,7 @@ export async function validateGeminiApiKey(
       const response = await fetch(url, {
         method: 'POST',
         signal: controller.signal,
-        headers: buildAiHeaders(clean, true),
+        headers: buildAiHeaders(clean, true, false),
         body: JSON.stringify({
           model: targetModel,
           version,
@@ -1137,12 +1187,18 @@ export async function validateGeminiApiKey(
       }
 
       lastStatus = response.status;
-      const errData = await response.json().catch(() => null);
-      const rawMsg: string =
-        errData?.error?.message ||
-        (typeof errData?.error === 'string' ? errData.error : '') ||
-        `HTTP ${response.status} (${response.statusText})`;
+      const { message: rawMsg, code: errCode } = await parseAiBackendError(response);
       lastErrorMsg = rawMsg;
+
+      if (response.status === 401 || errCode === 'AI_QUOTA_EXCEEDED' || errCode === 'AUTH_REQUIRED') {
+        return {
+          done: true,
+          result: {
+            valid: false,
+            message: rawMsg
+          }
+        };
+      }
 
       if (rawMsg.includes('free tier is not available')) {
         return {
@@ -1304,7 +1360,8 @@ export async function generateRecipesWithAI(
   }
 
   const apiKey = getGeminiApiKey();
-  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  const { canCall: canCallRemoteAi, missingAuthForServerKey } = hasRemoteAiCredentials(apiKey);
+  lastAiFallbackNotice = null;
   const cacheKey = getRecipeCacheKey(validIngredients, preferences);
   const cached = getCachedRecipes(cacheKey);
 
@@ -1313,16 +1370,30 @@ export async function generateRecipesWithAI(
   if (cached && cached.length > 0) {
     const isAiCached = cached.some(r => r.engineName?.includes('Gemini'));
     if ((!preferences?.strictApi && !canCallRemoteAi) || (isAiCached && (!preferences?.strictApi || canCallRemoteAi))) {
+      if (!canCallRemoteAi) {
+        lastAiFallbackNotice = missingAuthForServerKey
+          ? {
+              reason: 'auth_required',
+              message: 'Masuk akun BEMAS atau atur Gemini API Key pribadi untuk racikan Live Gemini AI. Saat ini menampilkan resep lokal.'
+            }
+          : {
+              reason: isGeminiLocalMode() ? 'local_mode' : 'no_api_key',
+              message: isGeminiLocalMode()
+                ? 'Mode Lokal aktif — menampilkan resep dari engine deterministik BEMAS.'
+                : 'Belum terhubung ke Live Gemini AI — menampilkan resep dari engine deterministik BEMAS.'
+            };
+      }
       return cached;
     }
   }
 
   if (canCallRemoteAi) {
     const preferredModel = await getAvailableGeminiModel(apiKey);
-    const candidateModels = [
+    let candidateModels = [
       preferredModel,
       ...PREFERRED_GEMINI_MODELS.filter(m => m !== preferredModel)
     ];
+    let triedDynamicDiscovery = false;
 
     const prompt = `Anda adalah koki profesional cerdas dan asisten kuliner aplikasi BEMAS (Beli atau Masak).
 Pengguna memasukkan daftar bahan makanan: ${validIngredients.join(', ')}.
@@ -1370,7 +1441,8 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
 
     let lastError: Error | null = null;
 
-    for (const targetModel of candidateModels) {
+    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const targetModel = candidateModels[mIdx];
       try {
         console.info(`[BEMAS AI Recipe] 📡 Mengirim prompt ke Google Gemini (${targetModel})...`);
         const headers = buildAiHeaders(apiKey, true);
@@ -1393,10 +1465,40 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
         );
 
         if (!response.ok) {
-          const errData = await response.json().catch(() => null);
-          const rawMsg: string = errData?.error?.message || `HTTP ${response.status} (${response.statusText})`;
-          console.warn(`[BEMAS AI Recipe] ⚠️ Model ${targetModel} mengembalikan status ${response.status}: ${rawMsg}. Mencoba kandidat berikutnya...`);
-          lastError = new Error(`HTTP Error ${response.status}: ${rawMsg}`);
+          const { message: rawMsg, code: errCode } = await parseAiBackendError(response);
+          console.warn(`[BEMAS AI Recipe] ⚠️ Model ${targetModel} mengembalikan status ${response.status}: ${rawMsg}`);
+          lastError = new Error(rawMsg);
+          if (response.status === 401 || errCode === 'AUTH_REQUIRED') {
+            lastAiFallbackNotice = {
+              reason: 'auth_required',
+              message: rawMsg || 'Silakan masuk ke akun BEMAS atau atur API Key pribadi untuk memakai Live Gemini AI.'
+            };
+            break;
+          }
+          if (response.status === 429 && errCode === 'AI_QUOTA_EXCEEDED') {
+            lastAiFallbackNotice = {
+              reason: 'quota_exceeded',
+              message: rawMsg || 'Kuota AI harian tercapai. Menampilkan racikan dari engine lokal deterministik BEMAS.'
+            };
+            break;
+          }
+          if (response.status === 503 && errCode === 'NO_API_KEY') {
+            lastAiFallbackNotice = {
+              reason: 'no_api_key',
+              message: rawMsg
+            };
+            break;
+          }
+          if (response.status === 404 && !triedDynamicDiscovery) {
+            triedDynamicDiscovery = true;
+            const discovered = await fetchGoogleModelsList(apiKey);
+            const extras = discovered.filter(
+              m => m.includes('flash') && !m.includes('deprecated') && !candidateModels.includes(m)
+            );
+            if (extras.length > 0) {
+              candidateModels = [...candidateModels, ...extras.slice(0, 2)];
+            }
+          }
           if (response.status === 503 || response.status === 404 || response.status === 429 || rawMsg.includes('high demand')) {
             continue;
           }
@@ -1508,10 +1610,39 @@ PENTING - ATURAN KETAT VALIDASI PANGAN (CULINARY SAFETY GUARDRAIL):
     }
 
     if (preferences?.strictApi && lastError) {
+      if (
+        lastAiFallbackNotice?.reason === 'auth_required' ||
+        lastAiFallbackNotice?.reason === 'quota_exceeded'
+      ) {
+        throw lastError;
+      }
       throw new Error('Gagal terhubung ke layanan rekomendasi, silakan coba beberapa saat lagi');
     }
+    if (!lastAiFallbackNotice && lastError) {
+      lastAiFallbackNotice = {
+        reason: 'unavailable',
+        message: 'Live Gemini AI sedang sibuk atau gagal merespons — beralih ke engine lokal deterministik BEMAS.'
+      };
+    }
   } else if (preferences?.strictApi) {
+    if (missingAuthForServerKey) {
+      throw new Error(
+        'Silakan masuk ke akun BEMAS atau atur Gemini API Key pribadi untuk menggunakan layanan AI Live.'
+      );
+    }
     throw new Error('Gagal terhubung ke layanan rekomendasi, silakan coba beberapa saat lagi');
+  } else {
+    lastAiFallbackNotice = missingAuthForServerKey
+      ? {
+          reason: 'auth_required',
+          message: 'Masuk akun BEMAS atau atur API Key pribadi untuk racikan Live Gemini AI. Saat ini menampilkan resep engine lokal.'
+        }
+      : {
+          reason: isGeminiLocalMode() ? 'local_mode' : 'no_api_key',
+          message: isGeminiLocalMode()
+            ? 'Mode Lokal aktif — menampilkan resep dari engine deterministik BEMAS.'
+            : 'Belum terhubung ke Live Gemini AI — menampilkan resep dari engine deterministik BEMAS.'
+        };
   }
 
   // BEMAS Generative Culinary AI Engine (Offline Generative Synthesizer)
@@ -3014,12 +3145,18 @@ export async function detectIngredientsFromImage(
   }
 
   const apiKey = getGeminiApiKey();
-  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  const { canCall: canCallRemoteAi, missingAuthForServerKey } = hasRemoteAiCredentials(apiKey);
   const hasUploadedRaster = images.some(
     img =>
       img.engineName === 'Foto Unggahan Pengguna' &&
       Boolean(img.imageUrl?.match(/^data:image\/(?:png|jpeg|jpg|webp)/i))
   );
+
+  if (hasUploadedRaster && missingAuthForServerKey) {
+    throw new Error(
+      'Silakan masuk ke akun BEMAS atau masukkan Gemini API Key pribadi untuk menganalisis foto bahan.'
+    );
+  }
 
   const fallbackSeen = new Set<string>();
   const fallbackIngredients: string[] = [];
@@ -3144,6 +3281,7 @@ export async function detectIngredientsFromImage(
     });
 
     let visionApiFailed = false;
+    let lastVisionErrMsg = '';
     for (const targetModel of candidateModels) {
       try {
         const headers = buildAiHeaders(apiKey, true);
@@ -3167,6 +3305,20 @@ export async function detectIngredientsFromImage(
 
         if (!response.ok) {
           visionApiFailed = true;
+          const { message: rawMsg, code: errCode } = await parseAiBackendError(response);
+          lastVisionErrMsg = rawMsg;
+          if (response.status === 401 || errCode === 'AUTH_REQUIRED') {
+            lastAiFallbackNotice = { reason: 'auth_required', message: rawMsg };
+            break;
+          }
+          if (response.status === 429 && errCode === 'AI_QUOTA_EXCEEDED') {
+            lastAiFallbackNotice = { reason: 'quota_exceeded', message: rawMsg };
+            break;
+          }
+          if (response.status === 503 && errCode === 'NO_API_KEY') {
+            lastAiFallbackNotice = { reason: 'no_api_key', message: rawMsg };
+            break;
+          }
           if (response.status === 503 || response.status === 404 || response.status === 429) {
             continue;
           }
@@ -3279,6 +3431,13 @@ export async function detectIngredientsFromImage(
     }
 
     if (visionApiFailed && hasUploadedRaster) {
+      if (
+        lastVisionErrMsg &&
+        (lastAiFallbackNotice?.reason === 'auth_required' ||
+          lastAiFallbackNotice?.reason === 'quota_exceeded')
+      ) {
+        throw new Error(lastVisionErrMsg);
+      }
       throw new Error(
         'Layanan Gemini Vision gagal memeriksa isi foto. Periksa koneksi internet atau validitas Kunci API Gemini Anda.'
       );
@@ -3336,8 +3495,13 @@ export async function scanReceiptOrMarketPhotoWithAI(params: {
   }
 
   const apiKey = getGeminiApiKey();
-  const canCallRemoteAi = !isGeminiLocalMode() && (Boolean(apiKey) || isServerGeminiConfigured());
+  const { canCall: canCallRemoteAi, missingAuthForServerKey } = hasRemoteAiCredentials(apiKey);
   if (!canCallRemoteAi) {
+    if (missingAuthForServerKey) {
+      throw new Error(
+        'Silakan masuk ke akun BEMAS atau masukkan Gemini API Key pribadi untuk memindai foto struk/belanjaan.'
+      );
+    }
     throw new Error(
       'Kunci API Google Gemini belum aktif atau sedang dalam Mode Lokal. Atur Gemini API Key atau gunakan input manual.'
     );
@@ -3381,6 +3545,7 @@ export async function scanReceiptOrMarketPhotoWithAI(params: {
     `}\n` +
     `Aturan quantityLevel hanya boleh "full", "half", atau "low". estimatedShelfLifeDays antara 1 s.d. 30 hari.`;
 
+  let lastScanErrMsg = '';
   for (const targetModel of candidateModels) {
     try {
       const headers = buildAiHeaders(apiKey, true);
@@ -3411,6 +3576,16 @@ export async function scanReceiptOrMarketPhotoWithAI(params: {
       );
 
       if (!response.ok) {
+        const { message: rawMsg, code: errCode } = await parseAiBackendError(response);
+        lastScanErrMsg = rawMsg;
+        if (
+          response.status === 401 ||
+          errCode === 'AUTH_REQUIRED' ||
+          (response.status === 429 && errCode === 'AI_QUOTA_EXCEEDED') ||
+          (response.status === 503 && errCode === 'NO_API_KEY')
+        ) {
+          throw new Error(rawMsg);
+        }
         if (response.status === 503 || response.status === 404 || response.status === 429) {
           continue;
         }
@@ -3463,11 +3638,13 @@ export async function scanReceiptOrMarketPhotoWithAI(params: {
       }
     } catch (err) {
       if (err instanceof CulinaryGuardrailError) throw err;
+      if (lastScanErrMsg && err instanceof Error && err.message === lastScanErrMsg) throw err;
       if (isNetworkOrAbortError(err)) break;
     }
   }
 
   throw new Error(
-    `AI Vision belum berhasil membaca "${params.fileName || 'foto'}". Periksa Kunci API Gemini atau ketik bahan secara manual.`
+    lastScanErrMsg ||
+      `AI Vision belum berhasil membaca "${params.fileName || 'foto'}". Periksa Kunci API Gemini atau ketik bahan secara manual.`
   );
 }

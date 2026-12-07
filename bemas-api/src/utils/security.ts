@@ -38,7 +38,7 @@ export function sanitizeText(input: unknown): string {
   do {
     previous = clean;
     clean = clean
-      .replace(/<+[^<>]*>/gm, '')
+      .replace(/<+\/?[a-zA-Z!][^<>]*>/gm, '')
       .replace(/<+\/?[a-zA-Z!][a-zA-Z0-9-]*[\s\S]*$/gm, '');
   } while (clean !== previous);
 

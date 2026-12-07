@@ -188,7 +188,8 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   onNavigateToMap,
   onNavigateToSubscription,
   onOpenChefRecipe,
-  onOpenRecipeWithIngredients
+  onOpenRecipeWithIngredients,
+  onSyncNotifications
 }) => {
   const [subTab, setSubTab] = useState<ProSubTab>('plan');
   const [overview, setOverview] = useState<ProOverviewResponse | null>(null);
@@ -198,6 +199,8 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
   const isDispatchingSyncRef = useRef(false);
   const isMountedRef = useRef(true);
   const proReqIdRef = useRef(0);
+  const onSyncNotificationsRef = useRef(onSyncNotifications);
+  onSyncNotificationsRef.current = onSyncNotifications;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -270,7 +273,22 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
     setMaxMinutes(prefs.maxCookMinutes);
     setSelectedTools(prefs.cookingTools.length > 0 ? prefs.cookingTools : ['Satu Kompor']);
     setSelectedDiets(prefs.dietaryRestrictions);
+    if (onSyncNotificationsRef.current && data.reminders?.length > 0) {
+      onSyncNotificationsRef.current(data.reminders, { unread: false });
+    }
   }, []);
+
+  const applyProOverviewUpdate = useCallback(
+    (data: ProOverviewResponse) => {
+      proReqIdRef.current += 1;
+      setOverview(data);
+      if (onSyncNotificationsRef.current && data.reminders?.length > 0) {
+        onSyncNotificationsRef.current(data.reminders, { unread: true });
+      }
+      dispatchProSync();
+    },
+    [dispatchProSync]
+  );
 
   const loadProState = useCallback(async () => {
     const reqId = ++proReqIdRef.current;
@@ -470,7 +488,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         { method: 'POST' }
       );
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         const updatedPlan = targetDate
           ? res.data.state.mealPlans.find(p => p.date === targetDate)
           : res.data.state.mealPlans[0];
@@ -496,7 +514,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify({ mode, itemId })
       });
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         if (mode === 'buy_all') {
           showToast('success', 'Semua bahan di daftar belanja otomatis masuk ke stok kulkas!');
         }
@@ -521,7 +539,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify(payload)
       });
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         if (payload.addName) {
           setManualIngredient('');
           showToast(
@@ -550,7 +568,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify({ detectedIngredients: detected })
       });
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         showToast('success', 'Stok kulkas & jadwal 7 hari berhasil disinkronkan!');
       } else {
         showToast('error', res.error || 'Gagal sinkronisasi kulkas mingguan.');
@@ -574,7 +592,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify({ placeId, placeName, menuName, estimatedCostIdr })
       });
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         showToast(
           'success',
           `Dicatat makan di ${placeName} (${formatIdr(estimatedCostIdr)}). Jatah makan luar terupdate!`
@@ -685,7 +703,7 @@ export const ProKitchenPage: React.FC<ProKitchenPageProps> = ({
         body: JSON.stringify({ items: receiptDrafts })
       });
       if (res.ok && res.data?.success) {
-        setOverview(res.data);
+        applyProOverviewUpdate(res.data);
         setReceiptDrafts(null);
         setReceiptPhotoPreview(null);
         setReceiptPhotoName(null);
