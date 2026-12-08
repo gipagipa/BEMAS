@@ -383,6 +383,9 @@ export function createProRouter(
               order_id: txId,
               gross_amount: pkg.priceIdr
             },
+            qris: {
+              acquirer: 'gopay'
+            },
             customer_details: {
               first_name: user.name,
               email: user.email
@@ -396,10 +399,17 @@ export function createProRouter(
         const midtransData = (await midtransRes.json().catch(() => null)) as {
           status_code?: string;
           status_message?: string;
+          transaction_id?: string;
           qr_string?: string;
           actions?: Array<{ name?: string; url?: string }>;
         } | null;
-        const qrActionUrl = midtransData?.actions?.find(a => a.name === 'generate-qr-code')?.url;
+        const qrActionUrl =
+          midtransData?.actions?.find(a => a.name === 'generate-qr-code')?.url ||
+          midtransData?.actions?.find(a => a.name === 'generate-qr-code-v2')?.url ||
+          midtransData?.actions?.find(a => typeof a.url === 'string' && a.url.includes('/qr-code'))?.url ||
+          (midtransData?.transaction_id
+            ? `${getMidtransBaseUrl()}/v2/qris/${encodeURIComponent(midtransData.transaction_id)}/qr-code`
+            : undefined);
         const resolvedQr = qrActionUrl || midtransData?.qr_string;
         if (!midtransRes.ok || !resolvedQr || (midtransData?.status_code && !midtransData.status_code.startsWith('2'))) {
           res.status(502).json({

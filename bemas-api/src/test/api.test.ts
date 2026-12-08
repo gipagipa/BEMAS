@@ -2264,4 +2264,56 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
       }
     }
   });
+
+  it('Midtrans QRIS Checkout: mengirim acquirer gopay & memilih URL generate-qr-code-v2 alih-alih some-random-qr-string', async () => {
+    const prevMidtransKey = config.midtransServerKey;
+    const prevMidtransProd = config.midtransIsProduction;
+    const origFetch = globalThis.fetch;
+    let capturedBody: Record<string, unknown> | null = null;
+    try {
+      config.midtransServerKey = 'SB-Mid-server-TestKey123';
+      config.midtransIsProduction = false;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.sandbox.midtrans.com/v2/charge') {
+          capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              status_code: '201',
+              transaction_id: 'mid-tx-abc-123',
+              qr_string: 'some-random-qr-string',
+              actions: [
+                {
+                  name: 'generate-qr-code-v2',
+                  method: 'GET',
+                  url: 'https://api.sandbox.midtrans.com/v2/qris/mid-tx-abc-123/qr-code-v2'
+                }
+              ]
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      const login = await request(app).post('/api/v1/auth/login').send({
+        email: 'giva@student.itk.ac.id',
+        password: 'Password123!'
+      });
+      const res = await request(app)
+        .post('/api/v1/pro/subscriptions/checkout')
+        .set('Authorization', `Bearer ${login.body.token}`)
+        .send({ packageId: 'monthly_15k' });
+
+      expect(res.status).toBe(201);
+      expect(capturedBody?.qris).toEqual({ acquirer: 'gopay' });
+      expect(res.body.transaction.qrisCode).toBe(
+        'https://api.sandbox.midtrans.com/v2/qris/mid-tx-abc-123/qr-code-v2'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      config.midtransServerKey = prevMidtransKey;
+      config.midtransIsProduction = prevMidtransProd;
+    }
+  });
 });
