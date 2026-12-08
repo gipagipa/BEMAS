@@ -297,6 +297,7 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       const tempeTahuRecipes = await generateRecipesWithAI(['Tempe', 'Tahu Putih']);
       tempeTahuRecipes.forEach(recipe => {
         expect(recipe.additionalIngredients.join(' ')).not.toMatch(forbiddenExtras);
+        expect(recipe.steps.join(' ')).not.toMatch(forbiddenExtras);
         expect(recipe.steps.join(' ').toLowerCase()).toContain('tahu');
       });
     });
@@ -805,6 +806,137 @@ describe('SDD & TDD Suite 2: Rekomendasi Resep Berbasis Bahan AI (FR-03 / UC-03)
       expect(urgentEval.verdict).toBe('MASAK');
       expect(urgentEval.estimatedCookCostIdr).toBeGreaterThan(urgentEval.estimatedBuyCostIdr);
       expect(urgentEval.savingsIdr).toBe(0);
+    });
+
+    it('Regresi Ikan Kakap & Buncis: bahan, tambahan, dan langkah memasak sinkron 100% tanpa sisipan takaran ganda', async () => {
+      localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
+      localStorage.removeItem(STORAGE_KEYS.RECIPE_CACHE);
+
+      const recipes = await generateRecipesWithAI(['Ikan Kakap', 'Buncis']);
+      expect(recipes.length).toBeGreaterThanOrEqual(2);
+
+      const unrequestedExtras = /jeruk nipis|jeruk limau|mentega|kecap|saus tiram|bawang|cabai|nasi|bahan utama/i;
+      recipes.forEach(recipe => {
+        const stepsText = recipe.steps.join(' ').toLowerCase();
+        expect(recipe.additionalIngredients.join(' ')).not.toMatch(unrequestedExtras);
+        expect(stepsText).not.toMatch(unrequestedExtras);
+        expect(stepsText).not.toContain('sesuai takaran, aduk rata dan masak hingga matang sempurna');
+        expect(stepsText).toContain('ikan kakap');
+        expect(stepsText).toContain('buncis');
+      });
+    });
+
+    it('Regresi Live AI Retry: otomatis mencoba model cadangan saat AbortError atau HTTP 504 serta menerima frasa pelengkap nasi di judul', async () => {
+      localStorage.removeItem(STORAGE_KEYS.RECIPE_CACHE);
+      storage.setGeminiApiKey('AIzaSyRetryTestKey');
+
+      let generateAttempts = 0;
+      const retryFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v1/ai/models')) {
+          return new Response(
+            JSON.stringify({ models: ['gemini-flash-lite-latest', 'gemini-2.5-flash'], version: 'v1beta' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        generateAttempts += 1;
+        if (generateAttempts === 1) {
+          throw new DOMException('The operation was aborted', 'AbortError');
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify([
+                        {
+                          title: 'Tumis Ikan Kakap & Buncis Pendamping Nasi',
+                          description: 'Olahan ikan kakap dan buncis gurih sederhana.',
+                          matchedIngredients: ['Ikan Kakap', 'Buncis'],
+                          additionalIngredients: ['Minyak Goreng', 'Garam', 'Merica'],
+                          prepTime: '15 Menit',
+                          difficulty: 'Mudah',
+                          servings: 2,
+                          steps: [
+                            'Potong ikan kakap dan buncis sesuai ukuran saji.',
+                            'Panaskan minyak goreng, masak ikan kakap lalu masukkan buncis bersama garam dan merica hingga matang.'
+                          ],
+                          tips: 'Masak buncis sebentar agar tetap renyah.'
+                        }
+                      ])
+                    }
+                  ]
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const retriedAfterAbort = await generateRecipesWithAI(['Ikan Kakap', 'Buncis']);
+      expect(generateAttempts).toBe(2);
+      expect(retriedAfterAbort[0].engineName).toBe('Google Gemini Flash');
+      expect(retriedAfterAbort[0].title).toContain('Pendamping Nasi');
+
+      retryFetchSpy.mockRestore();
+      localStorage.removeItem(STORAGE_KEYS.RECIPE_CACHE);
+
+      let gatewayAttempts = 0;
+      const gatewaySpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v1/ai/models')) {
+          return new Response(
+            JSON.stringify({ models: ['gemini-flash-lite-latest', 'gemini-2.5-flash'], version: 'v1beta' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        gatewayAttempts += 1;
+        if (gatewayAttempts === 1) {
+          return new Response(
+            JSON.stringify({ success: false, error: 'Upstream Gemini timeout' }),
+            { status: 504, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify([
+                        {
+                          title: 'Sup Ikan Kakap Buncis Bening',
+                          description: 'Sup hangat ikan kakap dan buncis segar.',
+                          matchedIngredients: ['Ikan Kakap', 'Buncis'],
+                          additionalIngredients: ['Air Matang', 'Garam', 'Merica'],
+                          prepTime: '15 Menit',
+                          difficulty: 'Mudah',
+                          servings: 2,
+                          steps: ['Rebus air matang, masukkan ikan kakap dan buncis bersama garam serta merica.']
+                        }
+                      ])
+                    }
+                  ]
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const retriedAfter504 = await generateRecipesWithAI(['Ikan Kakap', 'Buncis']);
+      expect(gatewayAttempts).toBe(2);
+      expect(retriedAfter504[0].engineName).toBe('Google Gemini Flash');
+      expect(retriedAfter504[0].title).toBe('Sup Ikan Kakap Buncis Bening');
+      gatewaySpy.mockRestore();
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_API_KEY);
+      localStorage.removeItem(STORAGE_KEYS.RECIPE_CACHE);
     });
   });
 });
