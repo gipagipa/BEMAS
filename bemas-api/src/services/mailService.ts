@@ -70,6 +70,10 @@ function resolveProviders(cfg: AppConfig): Array<'resend' | 'brevo' | 'smtp'> {
   return providers;
 }
 
+export function hasConfiguredEmailProvider(cfg: AppConfig = config): boolean {
+  return resolveProviders(cfg).length > 0;
+}
+
 async function sendViaResend(cfg: AppConfig, payload: RawEmailPayload): Promise<MailSendResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);

@@ -2225,4 +2225,43 @@ describe('BEMAS REST API (FR-01 s.d. FR-11 + NFR-03..NFR-05)', () => {
       })
     ).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
   });
+
+  it('Vercel Reset Password Guard: menolak forgot-password (503) jika produksi tanpa provider email, dan fallback CORS Origin untuk resetUrl', async () => {
+    const prevEnv = config.nodeEnv;
+    const prevCors = [...config.corsOrigins];
+    const prevAppUrlEnv = process.env.APP_PUBLIC_URL;
+    try {
+      // 1. Produksi tanpa email provider (tidak pakai custom mailSender) -> 503 EMAIL_NOT_CONFIGURED
+      config.nodeEnv = 'production';
+      const unconfiguredApp = createApp(await InMemoryDataStore.createSeeded('Password123!'), {
+        enableRateLimit: false
+      });
+      const res503 = await request(unconfiguredApp).post('/api/v1/auth/forgot-password').send({
+        email: 'giva@student.itk.ac.id'
+      });
+      expect(res503.status).toBe(503);
+      expect(res503.body.code).toBe('EMAIL_NOT_CONFIGURED');
+
+      // 2. Jika APP_PUBLIC_URL kosong tetapi Origin masuk whitelist CORS_ORIGIN, resetUrl memakai Origin tsb
+      delete process.env.APP_PUBLIC_URL;
+      config.nodeEnv = 'test';
+      config.corsOrigins = ['https://bemas-frontend.vercel.app'];
+      sentEmails.length = 0;
+
+      const withAllowedOrigin = await request(app)
+        .post('/api/v1/auth/forgot-password')
+        .set('Origin', 'https://bemas-frontend.vercel.app')
+        .send({ email: 'giva@student.itk.ac.id' });
+      expect(withAllowedOrigin.status).toBe(200);
+      expect(sentEmails[0]?.resetUrl).toContain('https://bemas-frontend.vercel.app/#reset-password?token=');
+    } finally {
+      config.nodeEnv = prevEnv;
+      config.corsOrigins = prevCors;
+      if (prevAppUrlEnv !== undefined) {
+        process.env.APP_PUBLIC_URL = prevAppUrlEnv;
+      } else {
+        delete process.env.APP_PUBLIC_URL;
+      }
+    }
+  });
 });

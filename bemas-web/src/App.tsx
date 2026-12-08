@@ -21,7 +21,7 @@ const ResetPasswordPage = lazy(() =>
 const ProKitchenPage = lazy(() =>
   import('./pages/ProKitchenPage').then(m => ({ default: m.ProKitchenPage }))
 );
-import { STORAGE_KEYS, STORAGE_SYNC_EVENT, safeRemoveItem } from './services/storage';
+import { STORAGE_KEYS, STORAGE_SYNC_EVENT, safeGetItem, safeRemoveItem, safeSetItem } from './services/storage';
 import { setServerGeminiConfigured } from './services/aiPreferences';
 import { apiRequest, clearAuthSession, getAuthToken, getStoredSessionUser, updateStoredSessionUser } from './services/apiClient';
 import { CulinaryPlace, ProReminderItem, Recipe, User } from './types';
@@ -45,6 +45,8 @@ const TAB_TO_HASH: Record<EssentialTab, string> = {
   profile: '#profil',
   admin: '#admin'
 };
+
+const RESET_TOKEN_SESSION_KEY = 'bemas_pending_reset_token';
 
 function parseResetTokenFromHash(hash: string): string | null {
   const lower = hash.toLowerCase();
@@ -91,12 +93,16 @@ function syncUrlHash(tab: EssentialTab) {
 export function App() {
   const initialResetToken =
     typeof window !== 'undefined' ? parseResetTokenFromHash(window.location.hash) : null;
+  const restoredResetToken =
+    initialResetToken !== null
+      ? initialResetToken || safeGetItem(RESET_TOKEN_SESSION_KEY, true) || ''
+      : '';
 
   // Page Routing: 'app' | 'login' | 'register' | 'reset-password'
   const [currentView, setCurrentView] = useState<'app' | 'login' | 'register' | 'reset-password'>(
     initialResetToken !== null ? 'reset-password' : 'app'
   );
-  const [resetToken, setResetToken] = useState<string>(initialResetToken ?? '');
+  const [resetToken, setResetToken] = useState<string>(restoredResetToken);
 
   // Essential Tabs inside 'app': 'home' | 'recipe' | 'map' | 'favorites'
   const [activeTab, setActiveTab] = useState<EssentialTab>(() => {
@@ -153,11 +159,12 @@ export function App() {
 
   useEffect(() => {
     if (
-      initialResetToken !== null &&
+      initialResetToken &&
       typeof window !== 'undefined' &&
       window.location.hash.includes('token=') &&
       window.history?.replaceState
     ) {
+      safeSetItem(RESET_TOKEN_SESSION_KEY, initialResetToken, true);
       window.history.replaceState(null, '', '#reset-password');
     }
   }, [initialResetToken]);
@@ -167,6 +174,7 @@ export function App() {
       const nextResetToken = parseResetTokenFromHash(window.location.hash);
       if (nextResetToken !== null) {
         if (nextResetToken) {
+          safeSetItem(RESET_TOKEN_SESSION_KEY, nextResetToken, true);
           setResetToken(nextResetToken);
           if (window.location.hash.includes('token=') && window.history?.replaceState) {
             window.history.replaceState(null, '', '#reset-password');
@@ -456,6 +464,7 @@ export function App() {
         <ResetPasswordPage
           token={resetToken}
           onResetSuccess={notice => {
+            safeRemoveItem(RESET_TOKEN_SESSION_KEY, true);
             setResetToken('');
             if (typeof window !== 'undefined' && window.history?.replaceState) {
               window.history.replaceState(null, '', '#beranda');
@@ -463,6 +472,7 @@ export function App() {
             openLoginPage(notice);
           }}
           onNavigateToLogin={() => {
+            safeRemoveItem(RESET_TOKEN_SESSION_KEY, true);
             setResetToken('');
             if (typeof window !== 'undefined' && window.history?.replaceState) {
               window.history.replaceState(null, '', '#beranda');
@@ -470,6 +480,7 @@ export function App() {
             openLoginPage();
           }}
           onNavigateToHome={() => {
+            safeRemoveItem(RESET_TOKEN_SESSION_KEY, true);
             setResetToken('');
             setAuthNotice(null);
             setRegistrationSuccessNotice(false);

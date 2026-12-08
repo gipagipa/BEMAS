@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { config, normalizeCorsOrigin } from './config/env';
 import { BemasDataStore } from './db/store';
 import { fetchOsmNearbyPlaces, OsmFetcher } from './services/osmOverpass';
-import { createDefaultMailSender, MailSender } from './services/mailService';
+import { createDefaultMailSender, hasConfiguredEmailProvider, MailSender } from './services/mailService';
 import { createProRouter } from './routes/proRouter';
 import {
   AuthenticatedRequest,
@@ -851,6 +851,24 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
         return;
       }
 
+      if (!options.mailSender && config.nodeEnv === 'production' && !hasConfiguredEmailProvider(config)) {
+        res.status(503).json({
+          success: false,
+          code: 'EMAIL_NOT_CONFIGURED',
+          error:
+            'Layanan email pemulihan kata sandi belum dikonfigurasi di server. Pastikan RESEND_API_KEY, BREVO_API_KEY, atau SMTP_HOST sudah diisi.'
+        });
+        return;
+      }
+
+      const rawOrigin = typeof req.headers.origin === 'string' ? normalizeCorsOrigin(req.headers.origin) : '';
+      const resolvedPublicAppUrl =
+        process.env.APP_PUBLIC_URL?.trim()
+          ? config.appPublicUrl
+          : rawOrigin && rawOrigin !== '*' && config.corsOrigins.includes(rawOrigin)
+          ? rawOrigin
+          : config.appPublicUrl;
+
       const user = await store.findUserByEmail(cleanEmail);
       if (user) {
         const { rawToken, tokenHash } = generatePasswordResetToken();
@@ -862,7 +880,7 @@ export function createApp(store: BemasDataStore, options: CreateAppOptions = {})
           usedAt: null,
           createdAt: new Date().toISOString()
         });
-        const resetUrl = `${config.appPublicUrl}/#reset-password?token=${encodeURIComponent(rawToken)}`;
+        const resetUrl = `${resolvedPublicAppUrl}/#reset-password?token=${encodeURIComponent(rawToken)}`;
         await mailSender.sendPasswordResetEmail({
           to: user.email,
           name: user.name,

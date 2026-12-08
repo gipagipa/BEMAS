@@ -21,6 +21,7 @@ import {
   saveCachedRecipes,
 } from '../services/gemini';
 import { isNonEdibleChatPrompt } from '../services/agentChat';
+import { apiRequest } from '../services/apiClient';
 import { configureMockServer, MOCK_PAYMENT_SECRETS } from './mockApiServer';
 import type { Recipe } from '../types';
 
@@ -627,5 +628,21 @@ describe('Gemini Culinary Guardrail, Vision, Cache & Chat Hardening', () => {
     });
     expect(osmRes.status).toBe(200);
     expect((await osmRes.json()).radiusMeters).toBe(2000);
+  });
+
+  it('Vercel Proxy Guard: apiRequest menolak respons 200 non-JSON (SPA index.html fallback saat VITE_API_BASE_URL kosong)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<!doctype html><html><body>BEMAS</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' }
+      })
+    );
+    const res = await apiRequest('/api/v1/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'giva@student.itk.ac.id' })
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('VITE_API_BASE_URL');
+    fetchSpy.mockRestore();
   });
 });

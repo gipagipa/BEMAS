@@ -128,6 +128,14 @@ export async function apiRequest<T>(
       };
     }
 
+    if (response.status !== 204 && json === null) {
+      return {
+        ok: false,
+        status: response.status,
+        error: 'Respons API tidak valid (bukan JSON). Pastikan VITE_API_BASE_URL mengarah ke backend BEMAS.'
+      };
+    }
+
     return {
       ok: true,
       status: response.status,
